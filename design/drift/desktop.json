@@ -1,0 +1,16 @@
+{
+  "instance": "fixture", "focused": "editor", "output": "screen",
+  "workspaces": {
+    "desk": [["notes", "shell"], ["editor"], ["paper"], ["news"], ["call"]],
+    "reference": [], "later": [], "manual": [["parked"]]
+  },
+  "windows": {
+    "notes": {"app": "notes", "title": "Notebook", "idle_hours": 11},
+    "shell": {"app": "terminal", "title": "Notebook shell", "idle_hours": 8},
+    "editor": {"app": "editor", "title": "Draft", "idle_hours": 0},
+    "paper": {"app": "reader", "title": "Paper", "idle_hours": 50},
+    "news": {"app": "browser", "title": "News", "idle_hours": 12},
+    "call": {"app": "browser", "title": "Meeting", "idle_hours": 60},
+    "parked": {"app": "reader", "title": "Deliberately parked", "idle_hours": 100}
+  }
+}

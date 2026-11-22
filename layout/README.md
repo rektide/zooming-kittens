@@ -8,6 +8,8 @@ generated:
   at: 2026-10-15
   by: model:openai/gpt-6.1-sol#xhigh
 sources:
+  - resource: opencode://ses_dfb66203effeGsuZgNTQvH1lIw
+    title: Linked the separate reversible column drift experiment
   - resource: opencode://ses_e32a69b8cffeuqz3k5ZZz9V1oM
     title: Preserve quiet timer authority after owned focus retirement and verify ordinary native Feedback acceptance without learning clamped targets
   - resource: ../design/longcat/implementation-e0.gpt61s.md
@@ -35,6 +37,8 @@ verification:
 ---
 
 # Layout
+
+For inactivity-based reordering rather than sizing, see the [column drift rehearsal](../design/drift/README.md).
 
 `solver/` (`zk-layout`) calculates a bounded integer secondary-axis allocation
 from an ordered member list, baseline weights, optional emphasis and explicit
