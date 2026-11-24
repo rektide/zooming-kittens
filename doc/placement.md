@@ -11,6 +11,8 @@ sources:
     title: Implement and exercise this application as a WinState consumer
   - resource: opencode://ses_df436c8efffeiS7mZlBdXg0xwy
     title: Implement and test the one-use descriptor reply channel
+  - resource: opencode://ses_df436c87dffeGcViDhFiEmjJJX
+    title: Prepare the isolated native placement fixture with per-process traffic attribution
 ---
 
 # Place the active window relative to an anchor
@@ -109,3 +111,24 @@ not dependencies. Future queries can reuse the read-only endpoint.
 The [upstream consumer account](file:///home/rektide/src/winstate/doc/consumer/zooming-kittens.md)
 records what this tool actually takes from WinState and which changes would
 make future consumers simpler.
+
+## Verification
+
+The [native fixture](../app/zk/tests/headless/umbriel_place.sh) drives ten real
+test windows on two workspaces in an isolated Umbriel. Both lookup modes moved
+the middle member of one stack below a middle anchor in another, reordered it
+above a title/app-ID match, transferred it across workspaces, and retiled a
+float above another anchor. It compares every window's native column and row.
+Traffic attributed by process ID showed one windows/workspaces subscription
+from the oracle and all native writes from `place`. Dry-run and already-placed
+invocations issued no writes. The [scripted tests](../app/zk/tests/placement_cli.rs)
+exercise missing baselines, source loss, malformed updates, changed focus,
+and an action whose acknowledgement is lost.
+
+The live desktop was used only for read-only previews: resident and one-shot
+returned the same pair, direction and next step. The ZK build used sibling
+checkouts in scratch with `umbriel-state`'s `kubeless-view-memory` pin aligned
+to ZK's `0.42.0`; the current `../umbriel-rs` checkout pins `0.23.0`, which
+blocks in-place Cargo resolution independently of placement. With compatible
+siblings, run `cargo nextest run --workspace --all-features`; the native check
+has its separate harness invocation at the top of the fixture.
