@@ -5,6 +5,8 @@ description: Compositor-driven window sizing and terminal font automation.
 resource: README.md
 status: maintained
 sources:
+  - resource: opencode://ses_df43b4a02ffeEpV2bC82q2fYyF
+    title: Use WinState for anchor-relative placement and serve the layout over handle-off
   - resource: opencode://ses_e310ffa7fffeeG5JUHl4w0WCiE
     title: Document explicit Umbriel kitty zoom and independent backend feature selection
   - resource: opencode://ses_e32c4da49ffekNe2490gCdHuLp
@@ -28,6 +30,26 @@ feedback through the sibling `umbriel-rs` libraries. Bespoke conditional Umbriel
 allocation remains an explicit alternative.
 
 ## Features
+
+### Place a window beside an anchor (Umbriel)
+
+`zk place` takes the **currently active window** and puts it immediately below
+an existing tiled window, even if it starts in another column or workspace.
+Use `--direction above` to insert before the anchor instead.
+
+```sh
+zk oracle                                # keep this running in the graphical session
+zk place --dry-run --title 'Build log'   # preview from another terminal or keybinding
+zk place --title 'Build log'             # execute in this client
+zk place --direction above "$anchor_id"  # IDs come from `umbriel windows --json`
+zk place --oneshot --title 'Build log'   # same operation without the daemon
+```
+
+An exact title must identify one window; add `--app-id` to narrow it down.
+An ordinary floating source is tiled first on the destination workspace. Set
+`direction = "above"` in the `[place]` table or `ZK_PLACE__DIRECTION=above`
+for a different default. See [placement](doc/placement.md) for supported layouts,
+socket selection, how verification works and what happens if focus changes.
 
 ### Zoomer
 
@@ -152,9 +174,9 @@ The checkout uses a domain-grouped Cargo workspace. `cargo run -- --help` and
 `cargo build --release` at the root select the `zk` application; use
 `cargo nextest run --workspace` to check all workspace packages.
 
-Desktop packages currently use sibling development checkouts of `../umbriel-rs`
-and `../kubeless`. Their relative path dependencies are part of the development
-workspace setup.
+The development workspace expects sibling checkouts of `../umbriel-rs`,
+`../kubeless`, `../winstate` and `../handle-off` for Cargo path resolution.
+Placement is compiled by the `umbriel` feature; it needs neither Kitty nor niri.
 
 ### Select backends
 

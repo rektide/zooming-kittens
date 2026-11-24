@@ -6,6 +6,8 @@ resource: ARCHITECTURE.md
 status: maintained
 generated: { at: 2026-10-15, by: 'model:openai/gpt-6-astra#high' }
 sources:
+  - resource: opencode://ses_df43b4a02ffeEpV2bC82q2fYyF
+    title: Compose resident and one-shot WinState observation with client-side placement
   - resource: opencode://ses_e310ffa7fffeeG5JUHl4w0WCiE
     title: Integrate Umbriel into the existing focus-to-kitty composition with explicit shutdown restoration
   - resource: opencode://ses_e32a69b8cffeuqz3k5ZZz9V1oM
@@ -100,6 +102,17 @@ line's stock families and qualified internal-edge actions, independent of bespok
 extension presence. Explicit `--umbriel-control conditional` preserves that route.
 
 ## Desktop sources
+
+Anchor-relative placement is a separate consumer of the sibling WinState
+inventory. One `DesktopWatch` owns the joined layout in `zk oracle`;
+`place --oneshot` obtains the same `Desktop` with `read_desktop()`. A borrowed
+lookup resolves the active window and anchor and returns their placements and
+the destination's ordered IDs. The client determines the next native move,
+checks its operands, sends it, and consults the lookup again to verify the effect.
+The [placement contract](doc/placement.md) includes the handle-off JSON exchange;
+the [WinState consumer account](file:///home/rektide/src/winstate/doc/consumer/zooming-kittens.md)
+tracks shared API changes and remaining needs. Longcat and Zoomer still use
+their domain adapters below.
 
 Both native adapters return a source owner and bounded observer. Keep the source
 alive while using the observer; explicitly await `shutdown()` to join cleanup.

@@ -167,3 +167,8 @@ resize_debounce_ms = 500
 # verbose = true
 # socket_timeout_secs = 10
 # max_retries = 5
+
+# Where `zk place` inserts the active window. --direction overrides this;
+# the equivalent environment setting is ZK_PLACE__DIRECTION=above.
+[place]
+direction = "below"
