@@ -13,6 +13,8 @@ sources:
     title: Independent backend feature implementation and renewed Umbriel Longcat work
   - resource: opencode://ses_ec3316eefffejmDBXbZ28spBd7
     title: Longcat remake design, implementation integration and workspace usage updates
+  - resource: opencode://ses_df5dda62affePm2p4FGEpM2rZ4
+    title: Kubeless 0.42.0 adoption and corrected verification section
 ---
 
 # zooming-kittens
@@ -248,14 +250,26 @@ implementation findings and deferred upstream work.
 
 ## Verification
 
-The latest Umbriel integration passed 107 scoped tests, strict Clippy, all ten
-application feature configurations and service-generation tests. Workspace checks:
+At the Kubeless 0.42.0 adoption the workspace suite ran 288 passing tests,
+service generation included, and skipped two that need an isolated native
+compositor. Strict Clippy was clean and all 14 distinct combinations of the
+`niri`, `umbriel`, `kitty` and `export-facet` features passed `cargo check`.
+Those results come from an isolated copy, because this checkout resolves only
+beside siblings that agree on Kubeless versions: `umbriel-rs` must pin
+`kubeless-view-memory` at 0.42.0 too. Workspace checks:
 
 ```sh
 cargo nextest run --workspace --all-features
 cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo fmt --all --check
+cargo fmt --check -p zooming-kittens -p zk-desktop -p zk-niri -p zk-umbriel \
+  -p zk-export -p zk-layout -p zk-longcat -p zk-kitty -p zk-zoomer
 ```
+
+`cargo fmt --all` also covers local path-based dependencies, so from this
+checkout it reaches the sibling `umbriel-rs` crates and reports their
+formatting; the package-scoped form above checks this workspace alone. The
+sibling did not pass the `--all` form at that adoption, so expect it to fail
+until `umbriel-rs` is formatted.
 
 Scripted peers cover failure and continuity handling. Real ZK/native headless tests
 verify emphasis, focus switching, raw-weight restoration and external-edit
