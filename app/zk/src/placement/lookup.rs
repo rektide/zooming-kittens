@@ -11,7 +11,10 @@ use winstate::{
 #[serde(rename_all = "snake_case")]
 pub(super) enum Anchor {
     Id(String),
-    Title { title: String, app_id: Option<String> },
+    Title {
+        title: String,
+        app_id: Option<String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, clap::ValueEnum, Serialize, Deserialize)]
@@ -22,17 +25,34 @@ pub(crate) enum Direction {
     Below,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub(super) struct At {
-    pub id: String,
-    // Publication-local lifetime; a one-shot census has no continuity evidence.
-    pub first_seen: Option<u64>,
-    pub workspace: String,
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(super) struct Slot {
     pub column: usize,
     pub row: usize,
 }
 
-impl At {
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(super) struct At<P> {
+    pub id: String,
+    // Publication-local lifetime; a one-shot census has no continuity evidence.
+    pub first_seen: Option<u64>,
+    pub workspace: String,
+    pub slot: P,
+}
+
+impl<P> At<P> {
+    fn new(w: &WindowRow, slot: P, first_seen: Option<u64>) -> io::Result<Self> {
+        let ws = w
+            .workspace_id()
+            .ok_or_else(|| io::Error::other("window is outside a workspace"))?;
+        Ok(Self {
+            id: w.id().to_string(),
+            workspace: ws.to_string(),
+            first_seen,
+            slot,
+        })
+    }
+
     pub fn same_window(&self, other: &Self) -> bool {
         self.id == other.id && self.first_seen == other.first_seen
     }
@@ -42,37 +62,51 @@ impl At {
 /// anchor's workspace strip travels to the client (IDs, not native rows).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(super) struct Placement {
-    pub source: At,
-    pub anchor: At,
+    pub source: At<Option<Slot>>,
+    pub anchor: At<Slot>,
     pub output: String,
     pub workspace_index: usize,
     pub columns: Vec<Vec<String>>,
 }
 
-pub(super) fn plain(w: &NativeWindow) -> bool {
-    !w.floating
-        && w.scratchpad.is_empty()
+pub(super) fn ordinary(w: &NativeWindow) -> bool {
+    w.scratchpad.is_empty()
         && w.tabbed == Some(false)
         && w.tab_hidden == Some(false)
         && w.fullscreen == Some(false)
         && w.maximized == Some(false)
         && w.pinned == Some(false)
         && w.minimized == Some(false)
+        && (!w.floating
+            || w.parent
+                .as_ref()
+                .is_some_and(|parent| parent.as_str().is_empty()))
 }
 
-pub(super) fn lookup(desktop: &Desktop, selector: &Anchor, first_seen: impl Fn(&DesktopWindowId) -> Option<u64>) -> io::Result<Placement> {
-    let source = desktop.active().ok_or_else(|| io::Error::other("no active window"))?;
+pub(super) fn lookup(
+    desktop: &Desktop,
+    selector: &Anchor,
+    first_seen: impl Fn(&DesktopWindowId) -> Option<u64>,
+) -> io::Result<Placement> {
+    let source = desktop
+        .active()
+        .ok_or_else(|| io::Error::other("no active window"))?;
     let anchor = match selector {
         Anchor::Id(id) => desktop
             .window(&DesktopWindowId::new(id.as_str()))
             .ok_or_else(|| io::Error::other("anchor ID not found"))?,
         Anchor::Title { title, app_id } => {
-            let mut matches = desktop
-                .windows()
-                .filter(|w| w.title() == Some(title) && app_id.as_deref().is_none_or(|app| w.app_id() == Some(app)));
-            let first = matches.next().ok_or_else(|| io::Error::other("no window matches the anchor title"))?;
+            let mut matches = desktop.windows().filter(|w| {
+                w.title() == Some(title)
+                    && app_id.as_deref().is_none_or(|app| w.app_id() == Some(app))
+            });
+            let first = matches
+                .next()
+                .ok_or_else(|| io::Error::other("no window matches the anchor title"))?;
             if matches.next().is_some() {
-                return Err(io::Error::other("ambiguous anchor title; qualify with --app-id or use a window ID"));
+                return Err(io::Error::other(
+                    "ambiguous anchor title; qualify with --app-id or use a window ID",
+                ));
             }
             first
         }
@@ -81,24 +115,29 @@ pub(super) fn lookup(desktop: &Desktop, selector: &Anchor, first_seen: impl Fn(&
         return Err(io::Error::other("the anchor is the active window"));
     }
 
-    let locate = |w: &WindowRow| -> io::Result<At> {
-        let p = desktop.placement(w.id()).expect("row belongs to this census");
-        if let (Some(ws), Location::Slot(pos)) = (p.workspace, p.location)
-            && plain(w.native())
-        {
-            Ok(At {
-                id: w.id().to_string(),
-                workspace: ws.to_string(),
+    let locate = |w: &WindowRow| -> io::Result<Option<Slot>> {
+        let p = desktop
+            .placement(w.id())
+            .expect("row belongs to this census");
+        match (ordinary(w.native()), w.is_floating(), p.location) {
+            (true, false, Location::Slot(pos)) => Ok(Some(Slot {
                 column: pos.column,
                 row: pos.row,
-                first_seen: first_seen(w.id()),
-            })
-        } else {
-            Err(io::Error::other(format!("window {} is not an ordinary scrolling tile", w.id())))
+            })),
+            (true, true, Location::Floating) => Ok(None),
+            _ => Err(io::Error::other(format!(
+                "window {} has unsupported placement or presentation",
+                w.id()
+            ))),
         }
     };
-    let source = locate(source)?;
-    let anchor = locate(anchor)?;
+    let source = At::new(source, locate(source)?, first_seen(source.id()))?;
+    let anchor = At::new(
+        anchor,
+        locate(anchor)?
+            .ok_or_else(|| io::Error::other("anchor is floating; choose a tiled window"))?,
+        first_seen(anchor.id()),
+    )?;
     let scope = |id: &str| {
         desktop
             .workspace_layout(&id.into())
@@ -126,19 +165,25 @@ pub(super) fn lookup(desktop: &Desktop, selector: &Anchor, first_seen: impl Fn(&
         let mut previous_y = None;
         for tile in col.tiles() {
             let w = tile.window().native();
-            if tile.index() != rows.len() || !plain(w) {
-                return Err(io::Error::other("anchor strip contains a sparse row, tab group or unsupported tile"));
+            if tile.index() != rows.len() || w.floating || !ordinary(w) {
+                return Err(io::Error::other(
+                    "anchor strip contains a sparse row, tab group or unsupported tile",
+                ));
             }
             // Stock doesn't expose the strip axis. Require positive horizontal
             // column order and vertical row order before interpreting 'below'.
             if rows.is_empty() {
                 if previous_x.is_some_and(|x| w.x <= x) {
-                    return Err(io::Error::other("anchor columns are not observably left-to-right"));
+                    return Err(io::Error::other(
+                        "anchor columns are not observably left-to-right",
+                    ));
                 }
                 previous_x = Some(w.x);
             }
             if previous_y.is_some_and(|y| w.y <= y) {
-                return Err(io::Error::other("anchor rows are not observably top-to-bottom"));
+                return Err(io::Error::other(
+                    "anchor rows are not observably top-to-bottom",
+                ));
             }
             previous_y = Some(w.y);
             rows.push(w.id.to_string());
@@ -159,6 +204,7 @@ pub(super) fn lookup(desktop: &Desktop, selector: &Anchor, first_seen: impl Fn(&
 #[serde(rename_all = "snake_case")]
 pub(super) enum Step {
     Transfer,
+    Tile,
     ConsumeLeft,
     ConsumeRight,
     MoveUp,
@@ -167,14 +213,20 @@ pub(super) enum Step {
 
 impl Placement {
     pub fn next(&self, dir: Direction) -> Option<Step> {
-        let (s, a) = (&self.source, &self.anchor);
-        if s.workspace != a.workspace {
-            Some(Step::Transfer)
-        } else if s.column < a.column {
+        if self.source.workspace != self.anchor.workspace {
+            return Some(Step::Transfer);
+        }
+        let Some(s) = self.source.slot else {
+            return Some(Step::Tile);
+        };
+        let a = self.anchor.slot;
+        if s.column < a.column {
             Some(Step::ConsumeRight)
         } else if s.column > a.column {
             Some(Step::ConsumeLeft)
-        } else if (dir == Direction::Above && s.row.checked_add(1) == Some(a.row)) || (dir == Direction::Below && a.row.checked_add(1) == Some(s.row)) {
+        } else if (dir == Direction::Above && s.row.checked_add(1) == Some(a.row))
+            || (dir == Direction::Below && a.row.checked_add(1) == Some(s.row))
+        {
             None
         } else if s.row < a.row {
             Some(Step::MoveDown)
@@ -186,7 +238,12 @@ impl Placement {
     fn without_source(&self) -> Vec<Vec<&str>> {
         self.columns
             .iter()
-            .map(|c| c.iter().map(String::as_str).filter(|id| *id != self.source.id).collect::<Vec<_>>())
+            .map(|c| {
+                c.iter()
+                    .map(String::as_str)
+                    .filter(|id| *id != self.source.id)
+                    .collect::<Vec<_>>()
+            })
             .filter(|c| !c.is_empty())
             .collect()
     }
@@ -206,7 +263,14 @@ impl Placement {
             return false;
         }
         match step {
-            Step::Transfer => true,
+            Step::Transfer => return true,
+            Step::Tile => return s.slot.is_none() && new.slot.is_some(),
+            _ => {}
+        }
+        let (Some(s), Some(new)) = (s.slot, new.slot) else {
+            return false;
+        };
+        match step {
             Step::MoveUp => s.column == new.column && new.row.checked_add(1) == Some(s.row),
             Step::MoveDown => s.column == new.column && s.row.checked_add(1) == Some(new.row),
             Step::ConsumeLeft | Step::ConsumeRight => {
@@ -215,9 +279,17 @@ impl Placement {
                 } else {
                     s.column.checked_add(1)
                 };
-                let witness = neighbor.and_then(|i| self.columns.get(i)).and_then(|c| c.first());
-                witness.is_some_and(|id| after.columns.get(new.column).is_some_and(|col| col.contains(id)))
+                let witness = neighbor
+                    .and_then(|i| self.columns.get(i))
+                    .and_then(|c| c.first());
+                witness.is_some_and(|id| {
+                    after
+                        .columns
+                        .get(new.column)
+                        .is_some_and(|col| col.contains(id))
+                })
             }
+            Step::Tile | Step::Transfer => unreachable!(),
         }
     }
 }

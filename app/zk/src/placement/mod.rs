@@ -36,7 +36,11 @@ pub struct OracleCommand {
 #[derive(Debug, clap::Args)]
 pub struct PlaceCommand {
     /// Exact native window ID to place beside (see `umbriel windows --json`).
-    #[arg(required_unless_present = "title", conflicts_with = "title", value_name = "ANCHOR_ID")]
+    #[arg(
+        required_unless_present = "title",
+        conflicts_with = "title",
+        value_name = "ANCHOR_ID"
+    )]
     anchor: Option<String>,
     /// Instead select one window by its exact, case-sensitive title.
     #[arg(long)]
@@ -72,24 +76,32 @@ pub async fn serve(cmd: OracleCommand) -> io::Result<()> {
     let native = Native::open(cmd.socket)?;
     let path = rpc_path(cmd.oracle_socket)?;
     let mut term = signal(SignalKind::terminate())?;
-    let watch = DesktopWatch::open(&native.path).await.map_err(io::Error::other)?;
+    let watch = DesktopWatch::open(&native.path)
+        .await
+        .map_err(io::Error::other)?;
     native.check()?;
     let source = watch.source();
     let server = rpc::Server::bind(&path)?;
     let answer = |q: Question| {
         if q.compositor != native.id {
-            return Err(io::Error::other("oracle is watching a different Umbriel socket"));
+            return Err(io::Error::other(
+                "oracle is watching a different Umbriel socket",
+            ));
         }
         native.check()?;
         let cut = source.current();
         let desktop = cut.desktop().ok_or_else(|| {
             let reason = match (cut.windows(), cut.workspaces()) {
-                (Status::Stale { cause, .. }, _) | (_, Status::Stale { cause, .. }) => cause.to_string(),
+                (Status::Stale { cause, .. }, _) | (_, Status::Stale { cause, .. }) => {
+                    cause.to_string()
+                }
                 _ => format!("waiting for windows and workspaces ({:?})", cut.phase()),
             };
             io::Error::other(format!("layout unavailable: {reason}"))
         })?;
-        lookup(desktop, &q.anchor, |id| cut.window_key(id).map(|key| key.first_seen))
+        lookup(desktop, &q.anchor, |id| {
+            cut.window_key(id).map(|key| key.first_seen)
+        })
     };
     let result = tokio::select! {
         result = server.serve(answer) => result,
@@ -142,7 +154,10 @@ pub async fn place(cmd: PlaceCommand) -> io::Result<()> {
     };
     let selector = match (cmd.anchor, cmd.title) {
         (Some(id), None) => Anchor::Id(id),
-        (None, Some(title)) => Anchor::Title { title, app_id: cmd.app_id },
+        (None, Some(title)) => Anchor::Title {
+            title,
+            app_id: cmd.app_id,
+        },
         _ => unreachable!("clap requires exactly one selector"),
     };
     let native = Native::open(cmd.endpoints.socket)?;
@@ -150,10 +165,15 @@ pub async fn place(cmd: PlaceCommand) -> io::Result<()> {
         Oracle::Local
     } else {
         let path = rpc_path(cmd.endpoints.oracle_socket)?;
-        Oracle::Resident(
-            rpc::Client::connect(&path)
-                .map_err(|e| io::Error::new(e.kind(), format!("connecting to {}: {e}; start `zk oracle` or use --oneshot", path.display())))?,
-        )
+        Oracle::Resident(rpc::Client::connect(&path).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "connecting to {}: {e}; start `zk oracle` or use --oneshot",
+                    path.display()
+                ),
+            )
+        })?)
     };
     let mut p = oracle.ask(&native, &selector).await?;
     let anchor_id = Anchor::Id(p.anchor.id.clone()); // Never re-select by name mid-move.
@@ -163,12 +183,15 @@ pub async fn place(cmd: PlaceCommand) -> io::Result<()> {
             break;
         }
         if actions == 128 {
-            return Err(io::Error::other("stopped at the 128-action placement limit; inspect current layout"));
+            return Err(io::Error::other(
+                "stopped at the 128-action placement limit; inspect current layout",
+            ));
         }
-        native
-            .apply(&p, step)
-            .await
-            .map_err(|e| io::Error::other(format!("placement stopped after {actions} verified actions: {e}")))?;
+        native.apply(&p, step).await.map_err(|e| {
+            io::Error::other(format!(
+                "placement stopped after {actions} verified actions: {e}"
+            ))
+        })?;
         let observed = timeout(Duration::from_secs(2), async {
             loop {
                 let after = oracle.ask(&native, &anchor_id).await?;
@@ -176,13 +199,20 @@ pub async fn place(cmd: PlaceCommand) -> io::Result<()> {
                     return Ok(after);
                 }
                 if after != p {
-                    return Err(io::Error::other("focus, layout or window lifetime changed unexpectedly"));
+                    return Err(io::Error::other(
+                        "focus, layout or window lifetime changed unexpectedly",
+                    ));
                 }
                 sleep(Duration::from_millis(20)).await; // Re-read only; never resend a step.
             }
         })
         .await
-        .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "layout did not confirm the acknowledged action")));
+        .unwrap_or_else(|_| {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "layout did not confirm the acknowledged action",
+            ))
+        });
         p = observed.map_err(|e| {
             io::Error::other(format!(
                 "placement stopped after {actions} verified actions; {step:?} acknowledged but not verified: {e}"

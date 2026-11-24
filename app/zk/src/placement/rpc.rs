@@ -45,7 +45,10 @@ fn encode<T: Serialize>(value: &T, limit: usize) -> io::Result<Vec<u8>> {
     impl Write for Bounded {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             if bytes.len() > self.limit.saturating_sub(self.data.len()) {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, "oracle message too large"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "oracle message too large",
+                ));
             }
             self.data.extend_from_slice(bytes);
             Ok(bytes.len())
@@ -54,7 +57,10 @@ fn encode<T: Serialize>(value: &T, limit: usize) -> io::Result<Vec<u8>> {
             Ok(())
         }
     }
-    let mut writer = Bounded { data: Vec::new(), limit };
+    let mut writer = Bounded {
+        data: Vec::new(),
+        limit,
+    };
     serde_json::to_writer(&mut writer, value).map_err(io::Error::other)?;
     Ok(writer.data)
 }
@@ -65,7 +71,10 @@ pub(super) fn default_path() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "XDG_RUNTIME_DIR is not set"))?;
     let dir = PathBuf::from(dir);
     if !dir.is_absolute() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "XDG_RUNTIME_DIR must be absolute"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "XDG_RUNTIME_DIR must be absolute",
+        ));
     }
     Ok(dir.join("zk-oracle.sock"))
 }
@@ -80,18 +89,31 @@ impl Client {
         let socket = UnixDatagram::unbound()?;
         socket.set_nonblocking(true)?;
         socket.connect(path)?;
-        Ok(Self { socket: AsyncFd::new(socket)? })
+        Ok(Self {
+            socket: AsyncFd::new(socket)?,
+        })
     }
 
-    pub(super) async fn ask<Q: Serialize, R: DeserializeOwned>(&self, request: &Q) -> io::Result<R> {
-        let payload = encode(&Request { version: VERSION, request }, REQUEST_LIMIT)?;
+    pub(super) async fn ask<Q: Serialize, R: DeserializeOwned>(
+        &self,
+        request: &Q,
+    ) -> io::Result<R> {
+        let payload = encode(
+            &Request {
+                version: VERSION,
+                request,
+            },
+            REQUEST_LIMIT,
+        )?;
         let (receive, send) = UnixDatagram::pair()?;
         receive.set_nonblocking(true)?;
         let receive = AsyncFd::new(receive)?;
         timeout(DEADLINE, async {
             loop {
                 let mut ready = self.socket.writable().await?;
-                match ready.try_io(|socket| rights::send(socket.get_ref(), &payload, &[send.as_fd()])) {
+                match ready
+                    .try_io(|socket| rights::send(socket.get_ref(), &payload, &[send.as_fd()]))
+                {
                     Ok(result) => {
                         result?;
                         break;
@@ -139,10 +161,18 @@ fn private_parent(path: &Path) -> io::Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "socket needs a parent directory"))?;
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "socket needs a parent directory",
+            )
+        })?;
     // Reject a symlink as the immediate parent, rather than following it.
     let metadata = fs::symlink_metadata(parent)?;
-    if !metadata.is_dir() || metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o077 != 0 {
+    if !metadata.is_dir()
+        || metadata.uid() != rustix::process::geteuid().as_raw()
+        || metadata.mode() & 0o077 != 0
+    {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "oracle parent must be an owned private directory",
@@ -164,10 +194,16 @@ impl Server {
         };
         socket.set_nonblocking(true)?;
         let socket = AsyncFd::new(socket)?;
-        Ok(Self { socket, _bound: guard })
+        Ok(Self {
+            socket,
+            _bound: guard,
+        })
     }
 
-    pub(super) async fn serve<Q: DeserializeOwned, R: Serialize>(&self, answer: impl Fn(Q) -> io::Result<R>) -> io::Result<()> {
+    pub(super) async fn serve<Q: DeserializeOwned, R: Serialize>(
+        &self,
+        answer: impl Fn(Q) -> io::Result<R>,
+    ) -> io::Result<()> {
         loop {
             // A flood of invalid datagrams must not monopolize the executor.
             tokio::task::yield_now().await;
@@ -198,7 +234,8 @@ impl Server {
             let socket = UnixDatagram::from(message.descriptors.into_iter().next().unwrap());
             // Only an unnamed, connected Unix datagram pair is an acceptable return
             // channel. Never write to a file, stream, or named socket destination.
-            if rustix::net::sockopt::socket_type(&socket).ok() != Some(rustix::net::SocketType::DGRAM)
+            if rustix::net::sockopt::socket_type(&socket).ok()
+                != Some(rustix::net::SocketType::DGRAM)
                 || !matches!(socket.local_addr(), Ok(addr) if addr.is_unnamed())
                 || !matches!(socket.peer_addr(), Ok(addr) if addr.is_unnamed())
             {
@@ -212,7 +249,10 @@ impl Server {
                 continue;
             }
             let result = answer(request.request).map_err(|e| e.to_string());
-            let reply = Reply { version: VERSION, result };
+            let reply = Reply {
+                version: VERSION,
+                result,
+            };
             let payload = match encode(&reply, REPLY_LIMIT) {
                 Ok(payload) => payload,
                 Err(_) => encode(
@@ -225,7 +265,11 @@ impl Server {
             };
             // MSG_DONTWAIT is per-call: do not change the shared FD's status flags,
             // and never let a full or abandoned return queue stall the server.
-            let _ = rustix::net::send(&socket, &payload, rustix::net::SendFlags::DONTWAIT | rustix::net::SendFlags::NOSIGNAL);
+            let _ = rustix::net::send(
+                &socket,
+                &payload,
+                rustix::net::SendFlags::DONTWAIT | rustix::net::SendFlags::NOSIGNAL,
+            );
         }
     }
 }
@@ -268,7 +312,12 @@ mod tests {
         let task = tokio::spawn(async move { server.serve(|n: u32| Ok(n + 1)).await });
         let result: u32 = client.ask(&41u32).await.unwrap();
         assert_eq!(result, 42);
-        assert!(client.ask::<_, u32>(&"x".repeat(REQUEST_LIMIT)).await.is_err());
+        assert!(
+            client
+                .ask::<_, u32>(&"x".repeat(REQUEST_LIMIT))
+                .await
+                .is_err()
+        );
         task.abort();
         let _ = task.await;
         assert!(!path.exists());

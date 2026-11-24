@@ -45,6 +45,10 @@ fn disabled_commands_explain_the_build_requirement_before_io() {
     if !cfg!(feature = "niri") {
         disabled(&["export", "--stream"], "niri");
     }
+    if !cfg!(feature = "umbriel") {
+        disabled(&["place", "--oneshot", "anchor"], "umbriel");
+        disabled(&["oracle"], "umbriel");
+    }
     if !cfg!(all(feature = "niri", feature = "kitty")) {
         let feature = if cfg!(feature = "niri") {
             "kitty"
