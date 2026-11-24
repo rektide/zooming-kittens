@@ -223,6 +223,9 @@ pub async fn place(cmd: PlaceCommand) -> io::Result<()> {
     let status = if cmd.dry_run {
         "preview"
     } else if actions == 0 {
+        // A healthy watch can still be one event behind. Don't report a
+        // cached no-op as successful placement if the operands moved.
+        native.confirm_strip(&p).await?;
         "already_placed"
     } else {
         "placed"

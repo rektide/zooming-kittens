@@ -141,6 +141,40 @@ fn until(mut f: impl FnMut() -> bool) {
 }
 
 #[test]
+fn changed_native_strip_is_not_reported_as_already_placed() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = listener(dir.path());
+    let mut client = ChildGuard(
+        cmd(dir.path(), "place")
+            .args(["--oneshot", "anchor"])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut source = window("source", 0, true);
+    source["row"] = json!(1);
+    source["y"] = json!(300);
+    let anchor = window("anchor", 0, false);
+    for (q, data) in [
+        ("workspaces", workspace()),
+        ("windows", json!([source, anchor])),
+        ("windows", json!([window("source", 1, true), anchor])),
+    ] {
+        writeln!(request(&sock, json!({"cmd":q})), "{}", json!({"ok":data})).unwrap();
+    }
+    assert!(!client.0.wait().unwrap().success());
+    assert!(
+        std::io::read_to_string(client.0.stderr.take().unwrap())
+            .unwrap()
+            .contains("strip changed")
+    );
+    assert_eq!(
+        sock.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
 fn one_subscription_serves_multiple_queries_and_never_serves_last_good_as_current() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();

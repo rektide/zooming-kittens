@@ -75,6 +75,16 @@ impl Native {
         }
     }
 
+    pub async fn confirm_strip(&self, p: &Placement) -> io::Result<()> {
+        let windows: Vec<NativeWindow> = self.exchange(json!({"cmd":"windows"})).await?;
+        if !matches_strip(p, &windows) {
+            return Err(io::Error::other(
+                "focus or destination strip changed since lookup",
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn apply(&self, p: &Placement, step: Step) -> io::Result<()> {
         // The resident owns the joined desktop. These one-shot checks test
         // the native operands (including a mutable workspace display index);
@@ -92,12 +102,7 @@ impl Native {
                 return Err(io::Error::other("destination workspace selector changed"));
             }
         }
-        let windows: Vec<NativeWindow> = self.exchange(json!({"cmd":"windows"})).await?;
-        if !matches_strip(p, &windows) {
-            return Err(io::Error::other(
-                "focus or destination strip changed since lookup",
-            ));
-        }
+        self.confirm_strip(p).await?;
         let focus: NativeWindow = self.exchange(json!({"cmd":"focused-window"})).await?;
         if !focus.active || !at(&focus, &p.source) {
             return Err(io::Error::other("native action target changed"));

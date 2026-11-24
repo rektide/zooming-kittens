@@ -232,23 +232,24 @@ impl Server {
                 continue;
             }
             let socket = UnixDatagram::from(message.descriptors.into_iter().next().unwrap());
-            // Only an unnamed, connected Unix datagram pair is an acceptable return
-            // channel. Never write to a file, stream, or named socket destination.
+            // Trusted same-user caller. Check the offered reply channel before
+            // use; SCM_RIGHTS does not revoke the sender's aliases.
             if rustix::net::sockopt::socket_type(&socket).ok()
                 != Some(rustix::net::SocketType::DGRAM)
+                || !rustix::net::getsockname(&socket)
+                    .is_ok_and(|addr| addr.address_family() == rustix::net::AddressFamily::UNIX)
                 || !matches!(socket.local_addr(), Ok(addr) if addr.is_unnamed())
                 || !matches!(socket.peer_addr(), Ok(addr) if addr.is_unnamed())
             {
                 continue;
             }
-            let request: Request<Q> = match serde_json::from_slice(&message.payload) {
-                Ok(request) => request,
-                Err(_) => continue,
+            let result = match serde_json::from_slice::<Request<Q>>(&message.payload) {
+                Ok(request) if request.version == VERSION => {
+                    answer(request.request).map_err(|e| e.to_string())
+                }
+                Ok(_) => Err("unsupported oracle version".into()),
+                Err(_) => Err("invalid oracle request".into()),
             };
-            if request.version != VERSION {
-                continue;
-            }
-            let result = answer(request.request).map_err(|e| e.to_string());
             let reply = Reply {
                 version: VERSION,
                 result,
@@ -298,6 +299,7 @@ mod tests {
     #[tokio::test]
     async fn rights_roundtrip_and_bad_messages_do_not_stop_server() {
         let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let path = dir.path().join("oracle.sock");
         let server = Server::bind(&path).unwrap();
         let client = Client::connect(&path).unwrap();
