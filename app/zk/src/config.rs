@@ -186,6 +186,9 @@ pub struct Config {
 
     /// Longcat configuration for window height management
     pub longcat: LongcatConfig,
+
+    #[cfg(feature = "umbriel")]
+    pub place: crate::placement::PlaceConfig,
 }
 
 impl Default for Config {
@@ -202,6 +205,8 @@ impl Default for Config {
             #[cfg(feature = "kitty")]
             zoom: ZoomConfig::default(),
             longcat: LongcatConfig::default(),
+            #[cfg(feature = "umbriel")]
+            place: Default::default(),
         }
     }
 }

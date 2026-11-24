@@ -20,6 +20,14 @@ use kitty::KittyRegistry;
 
 mod commands;
 mod config;
+#[cfg(feature = "umbriel")]
+mod placement;
+#[cfg(feature = "umbriel")]
+use placement::{OracleCommand, PlaceCommand};
+#[cfg(not(feature = "umbriel"))]
+type PlaceCommand = DisabledCommand;
+#[cfg(not(feature = "umbriel"))]
+type OracleCommand = DisabledCommand;
 #[cfg(feature = "kitty")]
 use zk_kitty as kitty;
 #[cfg(any(feature = "niri", feature = "umbriel"))]
@@ -56,6 +64,10 @@ fn require_feature(enabled: bool, feature: &str) -> std::io::Result<()> {
 
 #[derive(Subcommand, Debug)]
 enum CliSubcommand {
+    /// Place the active Umbriel window in the anchor window's column.
+    Place(PlaceCommand),
+    /// Serve read-only placement lookups from a live Umbriel layout.
+    Oracle(OracleCommand),
     #[command(
         name = "conf-size",
         about = "Get the configured font size from kitty.conf"
@@ -229,6 +241,9 @@ impl Args {
 async fn main() -> std::io::Result<()> {
     let args = Args::parse();
     match &args.command {
+        Some(CliSubcommand::Place(_) | CliSubcommand::Oracle(_)) => {
+            require_feature(cfg!(feature = "umbriel"), "umbriel")?
+        }
         Some(CliSubcommand::ConfSize(_) | CliSubcommand::Cleanup | CliSubcommand::Font(_)) => {
             require_feature(cfg!(feature = "kitty"), "kitty")?
         }
@@ -244,6 +259,13 @@ async fn main() -> std::io::Result<()> {
         _ => {}
     }
     let cli_args = args.to_cli_args();
+
+    #[cfg(feature = "umbriel")]
+    match args.command {
+        Some(CliSubcommand::Place(command)) => return placement::place(command).await,
+        Some(CliSubcommand::Oracle(command)) => return placement::serve(command).await,
+        _ => {}
+    }
 
     // Handle subcommands
     #[cfg(feature = "kitty")]
