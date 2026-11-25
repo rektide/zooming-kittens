@@ -4,9 +4,13 @@ title: Bringing Longcat back
 description: Window-sizing work, upstream research and separately tracked activity and entity integrations.
 resource: design/longcat/README.md
 status: active
-updated: { at: 2026-11-12, by: 'model:openai/gpt-6.1-sol#high' }
+updated: { at: 2026-11-25, by: 'model:openai/gpt-6.2-sol' }
 generated: { at: 2026-10-22, by: 'model:openai/gpt-6-astra#medium' }
 sources:
+  - resource: opencode://ses_deb909430ffe3W55mmiKsHkUOJ
+    title: Confirm both quiet-navigation defaults and focused-float scope; file the feature work
+  - resource: quiet-navigation0.gpt62am.md
+    title: Astra medium proposal for separating focus from resize permission
   - resource: opencode://ses_e310e7816ffeno1fBCUgYLykPq
     title: Link the live manual-resize snapback correction and its two-axis quietness and native corner-grab evidence
   - resource: opencode://ses_e32a69b8cffeuqz3k5ZZz9V1oM
@@ -93,6 +97,34 @@ remain user decisions. The activity service is already running independently.
 
 Independent research precedes integration choices. Track upstream changes with
 their native owners and connect those tickets to this effort.
+
+## Quiet navigation
+
+**zk-longcat-quiet-nav** tracks the next sizing behavior, not deployment. The
+user selected **both settings on by default**, with independent opt-outs:
+
+- **Focused-float guard** (`zk-longcat-quiet-nav-float-guard`): while a floating
+  window has focus, send no automatic resize or restore commands. An unfocused
+  floater does not block tiled navigation. Continue observing and account for
+  commands already submitted.
+- **Sticky columns** (`zk-longcat-quiet-nav-sticky-columns`): moving from A2 to
+  B1 leaves A and B as they are. Moving from B1 to B2 can resize B alone, whether
+  focus moved by keyboard or mouse. Returning from a floater only arms the
+  current tile; it doesn't replay earlier resizing. Opt out to follow-focus
+  sizing; disabling both settings restores the legacy policy.
+
+[Astra medium's architecture proposal](quiet-navigation0.gpt62am.md) separates
+desktop focus from permission to resize. Use live column membership rather
+than a saved pixel cache, and assert **zero new resize submissions** on lateral
+travel so a resize-and-restore cycle cannot pass unnoticed. The confirmed
+defaults and focused-only scope above supersede the draft's open alternatives.
+The initial behavior covers vertical columns; rotated-stack behavior and
+whether to restore on shutdown outside a float hold were not user decisions.
+
+Start with ordinary Umbriel stock. The Episode follow-up
+(`zk-longcat-quiet-nav-episode-support`) covers niri and the evidence limit on
+conditional Umbriel, which cannot infer floating placement from an active ID
+missing from its supported-column snapshot. No runtime change is recorded here.
 
 ## Research returns
 
