@@ -28,6 +28,14 @@ use placement::{OracleCommand, PlaceCommand};
 type PlaceCommand = DisabledCommand;
 #[cfg(not(feature = "umbriel"))]
 type OracleCommand = DisabledCommand;
+#[cfg(feature = "umbriel")]
+mod rows;
+#[cfg(feature = "umbriel")]
+use rows::RowsCommand;
+#[cfg(not(feature = "umbriel"))]
+type RowsCommand = DisabledCommand;
+#[cfg(feature = "umbriel")]
+mod umbriel_ipc;
 #[cfg(feature = "kitty")]
 use zk_kitty as kitty;
 #[cfg(any(feature = "niri", feature = "umbriel"))]
@@ -68,6 +76,8 @@ enum CliSubcommand {
     Place(PlaceCommand),
     /// Serve read-only placement lookups from a live Umbriel layout.
     Oracle(OracleCommand),
+    /// List or move whole workspaces in the Umbriel row stack (no daemon).
+    Rows(RowsCommand),
     #[command(
         name = "conf-size",
         about = "Get the configured font size from kitty.conf"
@@ -241,7 +251,7 @@ impl Args {
 async fn main() -> std::io::Result<()> {
     let args = Args::parse();
     match &args.command {
-        Some(CliSubcommand::Place(_) | CliSubcommand::Oracle(_)) => {
+        Some(CliSubcommand::Place(_) | CliSubcommand::Oracle(_) | CliSubcommand::Rows(_)) => {
             require_feature(cfg!(feature = "umbriel"), "umbriel")?
         }
         Some(CliSubcommand::ConfSize(_) | CliSubcommand::Cleanup | CliSubcommand::Font(_)) => {
@@ -264,6 +274,7 @@ async fn main() -> std::io::Result<()> {
     match args.command {
         Some(CliSubcommand::Place(command)) => return placement::place(command).await,
         Some(CliSubcommand::Oracle(command)) => return placement::serve(command).await,
+        Some(CliSubcommand::Rows(command)) => return rows::run(command).await,
         _ => {}
     }
 

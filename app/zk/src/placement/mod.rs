@@ -13,9 +13,10 @@ use winstate::{
     umbriel::{DesktopWatch, Umbriel},
 };
 
+use crate::umbriel_ipc::{Native, SocketId};
+
 pub(crate) use lookup::Direction;
 use lookup::{Anchor, Placement, lookup};
-use native::{Native, SocketId};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]

@@ -1,81 +1,17 @@
 //! Stock Umbriel's placement actions target focus, not a pair of IDs. Check
 //! the facts they depend on immediately before each write, then observe the
 //! actual transition. These separate requests aren't a compositor transaction.
-use std::{
-    io,
-    os::unix::fs::{FileTypeExt, MetadataExt},
-    path::{Path, PathBuf},
-};
+use std::io;
 
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::{Value, json};
+use serde_json::json;
 use winstate::umbriel::{NativeWindow, NativeWorkspace};
+
+use crate::umbriel_ipc::Native;
 
 use super::lookup::{At, Placement, Slot, Step, ordinary};
 
-#[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
-pub(super) struct SocketId {
-    dev: u64,
-    ino: u64,
-}
-
-#[derive(Clone)]
-pub(super) struct Native {
-    pub path: PathBuf,
-    pub id: SocketId,
-}
-
-fn socket_id(path: &Path) -> io::Result<SocketId> {
-    let m = std::fs::metadata(path)?;
-    if !m.file_type().is_socket() {
-        return Err(io::Error::other("Umbriel endpoint isn't a socket"));
-    }
-    Ok(SocketId {
-        dev: m.dev(),
-        ino: m.ino(),
-    })
-}
-
 impl Native {
-    pub fn open(explicit: Option<PathBuf>) -> io::Result<Self> {
-        let endpoint = zk_umbriel::Discovery {
-            explicit,
-            ..zk_umbriel::Discovery::from_env()
-        }
-        .resolve()
-        .map_err(io::Error::other)?;
-        let path = endpoint.path().to_owned();
-        Ok(Self {
-            id: socket_id(&path)?,
-            path,
-        })
-    }
-
-    pub fn check(&self) -> io::Result<()> {
-        if socket_id(&self.path)? != self.id {
-            return Err(io::Error::other("Umbriel socket was replaced"));
-        }
-        Ok(())
-    }
-
-    async fn exchange<T: DeserializeOwned>(&self, request: Value) -> io::Result<T> {
-        self.check()?;
-        let mut bytes = serde_json::to_vec(&request)?;
-        bytes.push(b'\n');
-        let reply = winstate_ipc::exchange_line(&self.path, &bytes).await?;
-        #[derive(Deserialize)]
-        #[serde(rename_all = "snake_case")]
-        enum Reply<T> {
-            Ok(T),
-            Err(String),
-        }
-        match serde_json::from_slice(&reply)? {
-            Reply::Ok(value) => Ok(value),
-            Reply::Err(message) => Err(io::Error::other(message)),
-        }
-    }
-
-    pub async fn confirm_strip(&self, p: &Placement) -> io::Result<()> {
+    pub(super) async fn confirm_strip(&self, p: &Placement) -> io::Result<()> {
         let windows: Vec<NativeWindow> = self.exchange(json!({"cmd":"windows"})).await?;
         if !matches_strip(p, &windows) {
             return Err(io::Error::other(
@@ -85,7 +21,7 @@ impl Native {
         Ok(())
     }
 
-    pub async fn apply(&self, p: &Placement, step: Step) -> io::Result<()> {
+    pub(super) async fn apply(&self, p: &Placement, step: Step) -> io::Result<()> {
         // The resident owns the joined desktop. These one-shot checks test
         // the native operands (including a mutable workspace display index);
         // they never choose a substitute window or start another watch.

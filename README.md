@@ -17,6 +17,8 @@ sources:
     title: Longcat remake design, implementation integration and workspace usage updates
   - resource: opencode://ses_df5dda62affePm2p4FGEpM2rZ4
     title: Kubeless 0.42.0 adoption and corrected verification section
+  - resource: opencode://ses_deb35da12ffeo4lWcavGbO4DbN
+    title: Add and verify one-shot whole-workspace reordering on Umbriel
 ---
 
 # zooming-kittens
@@ -50,6 +52,22 @@ An ordinary floating source is tiled first on the destination workspace. Set
 `direction = "above"` in the `[place]` table or `ZK_PLACE__DIRECTION=above`
 for a different default. See [placement](doc/placement.md) for supported layouts,
 socket selection, how verification works and what happens if focus changes.
+
+### Move whole workspace rows (Umbriel)
+
+`zk rows` reorders entire workspaces on their current outputs, without moving
+windows between workspaces or needing a daemon.
+
+```sh
+zk rows list                            # sorted workspace IDs and names as JSON
+zk rows up                              # move the currently focused row up one slot
+zk rows down DP-3:4 DP-3:5 --dry-run    # preview a one-slot move of both IDs
+zk rows down DP-3:4 DP-3:5              # apply using IDs from your own list
+```
+
+On stock Umbriel, moving an inactive row first switches to it. See [workspace
+rows](doc/workspace-rows.md) for boundary behavior, verification, and the planned
+inline picker.
 
 ### Zoomer
 
