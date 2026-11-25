@@ -1,5 +1,11 @@
 //! Workspace moves planned from the workspace family alone.
-use std::{collections::BTreeSet, io, num::NonZeroIsize, path::PathBuf};
+use std::{
+    collections::BTreeSet,
+    io,
+    num::{NonZeroIsize, NonZeroUsize},
+    path::PathBuf,
+    str::FromStr,
+};
 
 use clap::{ArgGroup, Args, Subcommand};
 use serde::Serialize;
@@ -16,7 +22,7 @@ use crate::umbriel_ipc::Native;
     arg_required_else_help = true,
     subcommand_precedence_over_arg = true,
     subcommand_negates_reqs = true,
-    group(ArgGroup::new("move_intent").args(["ids", "count", "dry_run"]).multiple(true).required(true))
+    group(ArgGroup::new("move_intent").args(["selectors", "count", "dry_run"]).multiple(true).required(true))
 )]
 pub(crate) struct RowsCommand {
     /// Native Umbriel socket (otherwise use Umbriel discovery).
@@ -38,16 +44,41 @@ enum Operation {
 
 #[derive(Debug, Args)]
 struct MoveArgs {
-    /// Workspace IDs from `zk rows list`; bare ID suffixes use the preferred output.
-    /// Omit IDs to move the focused workspace.
-    #[arg(value_name = "WORKSPACE_ID")]
-    ids: Vec<String>,
+    /// One-based row number or `u:ID` on the preferred output; `u:DP-3:16` for an exact Umbriel ID.
+    /// Omit rows to move the focused workspace.
+    #[arg(value_name = "ROW")]
+    selectors: Vec<Selector>,
     /// Signed number of slots: negative moves up, positive moves down (default: 1).
     #[arg(short = 'n', long = "count", allow_negative_numbers = true, value_name = "SLOTS")]
     count: Option<NonZeroIsize>,
     /// Preview the swaps without switching or moving workspaces.
     #[arg(long)]
     dry_run: bool,
+}
+
+#[derive(Clone, Debug)]
+enum Selector {
+    Ordinal(NonZeroUsize),
+    UmbrielSuffix(String),
+    UmbrielId(String),
+}
+
+impl FromStr for Selector {
+    type Err = &'static str;
+
+    fn from_str(arg: &str) -> Result<Self, Self::Err> {
+        if let Some(id) = arg.strip_prefix("u:") {
+            match id.rsplit_once(':') {
+                Some((prefix, suffix)) if !prefix.is_empty() && !suffix.is_empty() => Ok(Self::UmbrielId(id.into())),
+                None if !id.is_empty() => Ok(Self::UmbrielSuffix(id.into())),
+                _ => Err("expected an Umbriel ID such as u:16 or u:DP-3:16"),
+            }
+        } else if arg.bytes().all(|b| b.is_ascii_digit()) {
+            arg.parse().map(Self::Ordinal).map_err(|_| "row numbers must be positive, one-based integers")
+        } else {
+            Err("expected a one-based row number or an Umbriel ID prefixed with u:")
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -139,34 +170,52 @@ enum Plan<'a> {
     Moves(Vec<MoveSlots>),
 }
 
-fn select(basis: &Snapshot, ids: &[String]) -> io::Result<BTreeSet<usize>> {
+fn select(basis: &Snapshot, selectors: &[Selector]) -> io::Result<BTreeSet<usize>> {
     let focused = basis.rows.iter().position(|r| r.focused);
-    if ids.is_empty() {
+    if selectors.is_empty() {
         return focused
             .map(|slot| BTreeSet::from([slot]))
-            .ok_or_else(|| io::Error::other("no focused workspace; use a full ID from `zk rows list`"));
+            .ok_or_else(|| io::Error::other("no focused workspace; use a full Umbriel ID with u:"));
     }
+    let preferred_output = || {
+        focused
+            .map(|slot| basis.rows[slot].output.as_str())
+            .ok_or_else(|| io::Error::other("no preferred output; use a full Umbriel ID with u:"))
+    };
     let mut selected = BTreeSet::new();
-    for id in ids {
-        let slot = if id.contains(':') {
-            basis.rows.iter().position(|r| r.id == *id)
-        } else {
-            let output =
-                &basis.rows[focused.ok_or_else(|| io::Error::other("no preferred output for a bare workspace ID; use a full ID from `zk rows list`"))?].output;
-            // The prefix reflects where Umbriel allocated the ID, not
-            // necessarily where the workspace is now after an output transfer.
-            let mut matches = basis
+    for selector in selectors {
+        let slot = match selector {
+            Selector::Ordinal(index) => {
+                let output = preferred_output()?;
+                basis
+                    .rows
+                    .iter()
+                    .position(|r| r.output == output && r.index == index.get())
+                    .ok_or_else(|| io::Error::other(format!("no row {index} on {output:?}; see `zk rows list`")))?
+            }
+            Selector::UmbrielId(id) => basis
                 .rows
                 .iter()
-                .enumerate()
-                .filter(|(_, r)| r.output == *output && r.id.rsplit_once(':').map_or(r.id.as_str(), |(_, suffix)| suffix) == id);
-            let slot = matches.next().map(|(i, _)| i);
-            if matches.next().is_some() {
-                return Err(io::Error::other(format!("ambiguous workspace ID suffix {id:?} on {output:?}; use a full ID")));
+                .position(|r| r.id == *id)
+                .ok_or_else(|| io::Error::other(format!("unknown Umbriel workspace ID {id:?}; see `zk rows list`")))?,
+            Selector::UmbrielSuffix(id) => {
+                let output = preferred_output()?;
+                // IDs can retain their original prefix after an output transfer.
+                let mut matches = basis
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| r.output == output && r.id.rsplit_once(':').map_or(r.id.as_str(), |(_, suffix)| suffix) == id);
+                let slot = matches
+                    .next()
+                    .map(|(i, _)| i)
+                    .ok_or_else(|| io::Error::other(format!("unknown Umbriel workspace ID suffix {id:?} on {output:?}; see `zk rows list`")))?;
+                if matches.next().is_some() {
+                    return Err(io::Error::other(format!("ambiguous workspace ID suffix {id:?} on {output:?}; use u:<full-id>")));
+                }
+                slot
             }
-            slot
         };
-        let slot = slot.ok_or_else(|| io::Error::other(format!("unknown workspace ID {id:?}; see `zk rows list`")))?;
         if !selected.insert(slot) {
             return Err(io::Error::other(format!("duplicate workspace ID {:?} in selection", basis.rows[slot].id)));
         }
@@ -174,8 +223,8 @@ fn select(basis: &Snapshot, ids: &[String]) -> io::Result<BTreeSet<usize>> {
     Ok(selected)
 }
 
-fn plan<'a>(basis: &'a Snapshot, ids: &[String], distance: NonZeroIsize) -> io::Result<Plan<'a>> {
-    let slots = select(basis, ids)?;
+fn plan<'a>(basis: &'a Snapshot, selectors: &[Selector], distance: NonZeroIsize) -> io::Result<Plan<'a>> {
+    let slots = select(basis, selectors)?;
     let mut moves = Vec::with_capacity(slots.len());
     for from in slots {
         let row = &basis.rows[from];
@@ -275,7 +324,7 @@ fn print_json(value: impl Serialize) -> io::Result<()> {
 
 pub(crate) async fn run(cmd: RowsCommand) -> io::Result<()> {
     let implicit = cmd.implicit_move;
-    if cmd.operation.is_some() && (!implicit.ids.is_empty() || implicit.count.is_some() || implicit.dry_run) {
+    if cmd.operation.is_some() && (!implicit.selectors.is_empty() || implicit.count.is_some() || implicit.dry_run) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "put move arguments after `zk rows move`, or omit `move` entirely",
@@ -288,7 +337,7 @@ pub(crate) async fn run(cmd: RowsCommand) -> io::Result<()> {
         Some(Operation::Move(args)) => args,
         None => implicit,
     };
-    let planned = match plan(&basis, &args.ids, args.count.unwrap_or(NonZeroIsize::new(1).unwrap()))? {
+    let planned = match plan(&basis, &args.selectors, args.count.unwrap_or(NonZeroIsize::new(1).unwrap()))? {
         Plan::Boundary(row) => {
             return print_json(json!({"status":"boundary", "id":row.id, "output":row.output}));
         }

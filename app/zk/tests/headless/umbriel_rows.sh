@@ -91,14 +91,14 @@ with ExitStack() as cleanup:
         assert [r['id'] for r in observed if r['focused']] == [ids[focused]], observed
         assert locations() == membership
 
-    gamma = ids['GAMMA'].rsplit(':', 1)[1]
-    assert zk(gamma, ids['DELTA'], '-n', '-2', '--dry-run')['status'] == 'preview'
+    gamma = 'u:' + ids['GAMMA'].rsplit(':', 1)[1]
+    assert zk('3', '4', '-n', '-2', '--dry-run')['status'] == 'preview'
     check(home, 'GAMMA')
-    assert zk('move', gamma, ids['BETA'], '-n', '-2')['status'] == 'boundary'
+    assert zk('move', gamma, '2', '-n', '-2')['status'] == 'boundary'
     check(home, 'GAMMA')
-    assert zk(gamma, ids['DELTA'], '-n', '-2')['status'] == 'moved'
+    assert zk('3', 'u:' + ids['DELTA'], '-n', '-2')['status'] == 'moved'
     check(home[2:4] + home[:2] + home[4:], 'DELTA')
-    assert zk('move', ids['DELTA'], gamma, '-n', '2')['status'] == 'moved'
+    assert zk('move', '2', gamma, '-n', '2')['status'] == 'moved'
     check(home, 'GAMMA')
     assert zk('move')['status'] == 'moved'
     check([*home[:2], home[3], home[2], *home[4:]], 'GAMMA')

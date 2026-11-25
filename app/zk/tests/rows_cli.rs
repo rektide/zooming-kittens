@@ -89,10 +89,10 @@ async fn list_sort_boundary_and_preview_are_workspace_only_reads() {
     let list = success(run(&["list"], vec![read("A B C D", "A")]).await);
     let ids: Vec<_> = list.as_array().unwrap().iter().map(|row| row["id"].as_str().unwrap()).collect();
     assert_eq!(ids, ["A", "B", "C", "D", "Z"]);
-    let boundary = success(run(&["move", "B", "C", "-n", "2"], vec![read("A B C D", "A")]).await);
+    let boundary = success(run(&["move", "2", "3", "-n", "2"], vec![read("A B C D", "A")]).await);
     assert_eq!(boundary["status"], "boundary");
     assert_eq!(boundary["id"], "C");
-    let preview = success(run(&["move", "D", "C", "-n", "-2", "--dry-run"], vec![read("A B C D", "A")]).await);
+    let preview = success(run(&["move", "4", "3", "-n", "-2", "--dry-run"], vec![read("A B C D", "A")]).await);
     assert_eq!(
         preview,
         json!({"status":"preview", "moves":[
@@ -111,7 +111,7 @@ async fn focused_workspace_needs_no_switch_and_selection_steps_from_leading_edge
     .await;
     assert_eq!(success(output)["status"], "moved");
     let output = run(
-        &["move", "B", "A", "-n", "+2"],
+        &["move", "1", "2", "-n", "+2"],
         vec![
             read("B A C D", "B"),
             switch(2),
@@ -141,7 +141,7 @@ async fn focused_workspace_needs_no_switch_and_selection_steps_from_leading_edge
 async fn topology_or_focus_change_during_switch_prevents_the_move() {
     for (order, focus) in [("A B C D", "A"), ("A B D C", "B")] {
         error(
-            run(&["move", "B", "-n", "-1"], vec![read("A B C D", "A"), switch(2), read(order, focus)]).await,
+            run(&["move", "2", "-n", "-1"], vec![read("A B C D", "A"), switch(2), read(order, focus)]).await,
             "switch did not leave the expected order and focus",
         );
     }
@@ -164,7 +164,7 @@ async fn uncertainty_noop_and_unexpected_order_abort_the_tail() {
             (action.0.clone(), reply),
         ];
         script.extend(after.map(|(order, focus)| read(order, focus)));
-        let result = run(&["move", "B", "C", "D", "-n", "-1"], script).await;
+        let result = run(&["move", "2", "3", "4", "-n", "-1"], script).await;
         assert!(String::from_utf8_lossy(&result.stderr).contains("1/3 verified swaps"));
         error(result, reason);
     }
@@ -172,29 +172,31 @@ async fn uncertainty_noop_and_unexpected_order_abort_the_tail() {
 
 #[tokio::test]
 async fn invalid_selection_and_non_contiguous_order_are_rejected_before_any_action() {
-    error(run(&["move", "B", "missing"], vec![read("A B C", "B")]).await, "unknown workspace ID");
-    error(run(&["move", "B", "B"], vec![read("A B C", "B")]).await, "duplicate workspace ID");
+    error(run(&["move", "2", "4"], vec![read("A B C", "B")]).await, "no row 4");
+    error(run(&["move", "2", "2"], vec![read("A B C", "B")]).await, "duplicate workspace ID");
     let (request, mut reply) = read("A B C", "B");
     reply.as_mut().unwrap()["ok"][1]["index"] = json!(2);
     error(run(&["move"], vec![(request, reply)]).await, "non-contiguous or duplicate workspace indices");
 }
 
 #[tokio::test]
-async fn shorthands_use_current_output_not_the_id_prefix_or_display_index() {
+async fn ordinals_and_explicit_ids_resolve_independently_on_the_preferred_output() {
     // A transferred workspace retains its original DP-3 prefix. DP-2 also has
     // suffix 7, but is not preferred. Suffix 8 exists only off this output.
     let native = |focus| {
         let (request, mut reply) = read("DP-1:11 DP-3:7 DP-1:9", focus);
         let rows = reply.as_mut().unwrap()["ok"].as_array_mut().unwrap();
         rows[0]["id"] = json!("DP-2:7");
+        rows[0]["focused"] = json!(focus == "DP-2:7");
         let mut other = rows[0].clone();
         other["id"] = json!("DP-2:8");
         other["index"] = json!(2);
         other["active"] = json!(false);
+        other["focused"] = json!(false);
         rows.push(other);
         (request, reply)
     };
-    let moves = success(run(&["move", "7", "DP-2:7", "--dry-run"], vec![native("DP-1:11")]).await);
+    let moves = success(run(&["move", "u:7", "u:DP-2:7", "--dry-run"], vec![native("DP-1:11")]).await);
     assert_eq!(
         moves["moves"],
         json!([
@@ -202,12 +204,17 @@ async fn shorthands_use_current_output_not_the_id_prefix_or_display_index() {
             {"id":"DP-3:7", "output":"DP-1", "from":2, "to":3}
         ])
     );
-    assert_eq!(success(run(&["move", "DP-2:7", "--dry-run"], vec![native("")]).await)["status"], "preview");
-    error(run(&["move", "7"], vec![native("")]).await, "no preferred output");
-    error(run(&["move", "8"], vec![native("DP-1:11")]).await, "unknown workspace ID");
-    error(run(&["move", "7", "DP-3:7"], vec![native("DP-1:11")]).await, "duplicate workspace ID");
+    assert_eq!(success(run(&["2", "u:DP-2:7", "--dry-run"], vec![native("DP-1:11")]).await), moves);
+    assert_eq!(success(run(&["1", "--dry-run"], vec![native("DP-2:7")]).await)["moves"][0]["id"], "DP-2:7");
+    // On DP-1 there is a native suffix 7, but there is no seventh row.
+    error(run(&["7"], vec![native("DP-1:11")]).await, "no row 7");
+    assert_eq!(success(run(&["move", "u:DP-2:7", "--dry-run"], vec![native("")]).await)["status"], "preview");
+    error(run(&["move", "1"], vec![native("")]).await, "no preferred output");
+    error(run(&["move", "u:7"], vec![native("")]).await, "no preferred output");
+    error(run(&["move", "u:8"], vec![native("DP-1:11")]).await, "unknown Umbriel workspace ID suffix");
+    error(run(&["move", "2", "u:DP-3:7"], vec![native("DP-1:11")]).await, "duplicate workspace ID");
     error(
-        run(&["move", "7"], vec![read("DP-1:7 DP-3:7 DP-1:9", "DP-1:7")]).await,
+        run(&["move", "u:7"], vec![read("DP-1:7 DP-3:7 DP-1:9", "DP-1:7")]).await,
         "ambiguous workspace ID suffix",
     );
 }
@@ -228,8 +235,8 @@ async fn zero_is_invalid_and_focus_loss_mid_distance_stops_after_the_verified_sw
 async fn implicit_move_parses_like_explicit_move_without_touching_bare_invocations() {
     let snapshot = || read("DP-1:11 DP-1:12 DP-1:13 DP-1:14", "DP-1:13");
     for (args, explicit) in [
-        (vec!["-n", "-2", "13", "--dry-run"], vec!["move", "-n", "-2", "13", "--dry-run"]),
-        (vec!["12", "13", "--dry-run"], vec!["move", "12", "13", "--dry-run"]),
+        (vec!["-n", "-2", "3", "--dry-run"], vec!["move", "-n", "-2", "3", "--dry-run"]),
+        (vec!["2", "u:13", "--dry-run"], vec!["move", "2", "u:13", "--dry-run"]),
         (vec!["--dry-run"], vec!["move", "--dry-run"]),
     ] {
         assert_eq!(success(run(&args, vec![snapshot()]).await), success(run(&explicit, vec![snapshot()]).await));
@@ -242,6 +249,9 @@ async fn implicit_move_parses_like_explicit_move_without_touching_bare_invocatio
     assert_eq!(success(result)["status"], "moved");
     error(run(&[], vec![]).await, "required arguments"); // Only --socket was supplied by the fixture.
     error(run(&["-n", "0"], vec![]).await, "invalid value '0'");
+    error(run(&["0"], vec![]).await, "positive, one-based integers");
+    error(run(&["DP-1:13"], vec![]).await, "prefixed with u:");
+    error(run(&["u:"], vec![]).await, "expected an Umbriel ID");
     error(run(&["list", "--dry-run"], vec![]).await, "unexpected argument");
     error(run(&["-n", "2", "list"], vec![]).await, "put move arguments after");
 }

@@ -8,7 +8,7 @@ author: model:openai/gpt-6.2-sol
 date: 2026-11-25
 sources:
   - resource: "opencode://ses_deb35da12ffeo4lWcavGbO4DbN"
-    title: Implement one-shot row reordering with signed distances, monitor-local IDs, and implicit move
+    title: Implement row reordering with signed distances, human ordinals, and native ID selectors
   - resource: /app/zk/src/rows.rs
     title: Planner, workspace-only read and checked execution
   - resource: /app/zk/tests/headless/umbriel_rows.sh
@@ -25,28 +25,36 @@ layout rule keyed by position can still apply at the new position.
 ```sh
 zk rows list
 zk rows -n -2                         # focused workspace, two slots up
-zk rows -n 2 4 5 --dry-run             # IDs 4 and 5 on the preferred monitor, two slots down
-zk rows move -n 2 DP-3:4 DP-3:5       # full IDs work across monitors
+zk rows 4 5 -n 2 --dry-run             # fourth and fifth rows, two slots down
+zk rows u:16 -n -2 --dry-run          # native ID suffix 16 on the preferred monitor
+zk rows u:DP-3:16 -n -2 --dry-run     # exact native ID, regardless of preferred monitor
 ```
 
-`move` is optional when you give workspace IDs, `-n`, or `--dry-run`.
+`move` is optional when you give row selectors, `-n`, or `--dry-run`.
 Bare `zk rows` shows help; `--socket` alone does not select an action.
 Use `zk rows list` to inspect the stacks, or `zk rows move` with no further
 arguments to move the focused workspace down one slot.
 
-Use IDs from `list` (the example IDs are illustrative), not names or display
-indices. A bare ID like `4` matches the suffix of a workspace ID on Umbriel's
-preferred monitor—normally the one under the pointer. That monitor is chosen
-once at invocation. If a suffix is ambiguous or no monitor is preferred, use
-the full ID. With no IDs, `move` targets the active workspace on the preferred
-monitor. `--socket PATH` overrides Umbriel socket discovery. The command needs
-the `umbriel` Cargo feature; it doesn't start or contact `zk oracle`.
+Select a workspace using either field shown by `zk rows list`:
+
+| Selector | Meaning |
+| --- | --- |
+| `4` | Fourth row (`index: 4`) on the preferred monitor, counting from 1. |
+| `u:16` | Native workspace ID ending in `:16` on the preferred monitor. |
+| `u:DP-3:16` | Exact native `id`, even if the workspace is now on a different monitor. |
+
+Bare numbers now mean row positions, **not native ID suffixes**. The preferred
+monitor is normally the one under the pointer and is chosen once at invocation.
+If a suffix is ambiguous or there is no preferred monitor, use `u:<full-id>`.
+With no selectors, `move` targets the active workspace on the preferred monitor.
+`--socket PATH` overrides Umbriel socket discovery. The command needs the
+`umbriel` Cargo feature; it doesn't start or contact `zk oracle`.
 
 `-n` (`--count`) is a signed distance: negative moves up, positive moves down,
 and omitting it moves down one slot. Zero is invalid. Each selected workspace
 moves that many positions on **its own output**, preserving the relative order
 of selected rows and of their unselected neighbors. For example, moving `C`
-and `D` up two slots in `[A B C D]` yields `[C D A B]`. Order of IDs on the
+and `D` up two slots in `[A B C D]` yields `[C D A B]`. Order of selectors on the
 command line does not matter. If any selected row would cross its output's
 edge, **none** move. The command reports JSON:
 
