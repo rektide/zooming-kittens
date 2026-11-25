@@ -8,7 +8,7 @@ author: model:openai/gpt-6.2-sol
 date: 2026-11-25
 sources:
   - resource: "opencode://ses_deb35da12ffeo4lWcavGbO4DbN"
-    title: Implement one-shot row reordering and verify whole-workspace swaps in isolated Umbriel
+    title: Implement one-shot row reordering, signed distances, and monitor-local IDs
   - resource: /app/zk/src/rows.rs
     title: Planner, workspace-only read and checked execution
   - resource: /app/zk/tests/headless/umbriel_rows.sh
@@ -24,25 +24,30 @@ layout rule keyed by position can still apply at the new position.
 
 ```sh
 zk rows list
-zk rows up
-zk rows down DP-3:4 DP-3:5 --dry-run
-zk rows down DP-3:4 DP-3:5
+zk rows move -n -2                    # focused workspace, two slots up
+zk rows move -n 2 4 5 --dry-run        # IDs 4 and 5 on the preferred monitor, two slots down
+zk rows move -n 2 DP-3:4 DP-3:5       # full IDs work across monitors
 ```
 
-Use exact IDs from `list` (the example IDs are illustrative), not names or
-display indices. With no IDs, `up` and `down` target Umbriel's focused workspace
-(the active workspace on the cursor-preferred output). `--socket PATH` overrides
-Umbriel socket discovery. The command needs the `umbriel` Cargo feature; it
-doesn't start or contact `zk oracle`.
+Use IDs from `list` (the example IDs are illustrative), not names or display
+indices. A bare ID like `4` matches the suffix of a workspace ID on Umbriel's
+preferred monitor—normally the one under the pointer. That monitor is chosen
+once at invocation. If a suffix is ambiguous or no monitor is preferred, use
+the full ID. With no IDs, `move` targets the active workspace on the preferred
+monitor. `--socket PATH` overrides Umbriel socket discovery. The command needs
+the `umbriel` Cargo feature; it doesn't start or contact `zk oracle`.
 
-Each selected workspace moves one position on **its own output**, preserving
-the relative order of selected rows and of their unselected neighbors. For
-example, moving `B` and `C` up in `[A B C D]` yields `[B C A D]`. Order of IDs
-on the command line does not matter. If any selected row is already at its
-output's edge in that direction, **none** move. The command reports JSON:
+`-n` (`--count`) is a signed distance: negative moves up, positive moves down,
+and omitting it moves down one slot. Zero is invalid. Each selected workspace
+moves that many positions on **its own output**, preserving the relative order
+of selected rows and of their unselected neighbors. For example, moving `C`
+and `D` up two slots in `[A B C D]` yields `[C D A B]`. Order of IDs on the
+command line does not matter. If any selected row would cross its output's
+edge, **none** move. The command reports JSON:
 
 - `list`: array of rows, ordered by output and one-based display index.
-- `preview` or `moved`: ordered `moves` with `id`, `output`, `from`, and `to`.
+- `preview` or `moved`: one entry per selected workspace with its full `id`,
+  `output`, starting `from`, and final `to` indices.
 - `boundary`: zero writes, with the blocking `id` and `output`.
 
 Dry-run sends no action and doesn't change focus. It previews order, not the
@@ -53,9 +58,10 @@ reserved dynamic empty workspace even when it appears as an adjacent row.
 
 Stock `workspace-move-up/down` acts on the focused workspace. For each inactive
 target, the client switches to its current index on its output, then rechecks
-the complete order and focused ID before requesting the swap. On success the
-last moved row normally stays focused; focus is not restored. Switching to a
-different output can move the pointer there.
+the complete order and focused ID before requesting the first swap. Each row
+advances via adjacent swaps; the leading row moves its full distance before
+the next row moves. On success the last moved row normally stays focused;
+focus is not restored. Switching to a different output can move the pointer there.
 
 Each acknowledgment is followed by a fresh workspace-only read. The client
 requires the exact adjacent swap in the complete output order before continuing.
@@ -69,8 +75,8 @@ deciding what to do next.
 
 The planned TUI stays inline (no alternate screen): Space toggles the row under
 the cursor, Enter locks in the selection, and each Up/Down in move mode requests
-one step for that selection. The current CLI already separates the one-step
-planner from action execution. The picker should retain IDs, not indices, and
+one step for that selection. The current CLI separates planning from action
+execution. The picker should retain IDs, not indices, and
 only advance from observed state. A focus switch can hide the terminal hosting
 the picker, so don't make stock switch-and-move the silent interactive default.
 See the [WinState consumer account](file:///home/rektide/src/winstate/doc/consumer/zooming-kittens.md#workspace-row-reordering)

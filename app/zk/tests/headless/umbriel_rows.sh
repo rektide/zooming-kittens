@@ -91,15 +91,16 @@ with ExitStack() as cleanup:
         assert [r['id'] for r in observed if r['focused']] == [ids[focused]], observed
         assert locations() == membership
 
-    assert zk('up', ids['GAMMA'], ids['BETA'], '--dry-run')['status'] == 'preview'
+    gamma = ids['GAMMA'].rsplit(':', 1)[1]
+    assert zk('move', gamma, ids['DELTA'], '-n', '-2', '--dry-run')['status'] == 'preview'
     check(home, 'GAMMA')
-    assert zk('up', ids['ALPHA'], ids['BETA'])['status'] == 'boundary'
+    assert zk('move', gamma, ids['BETA'], '-n', '-2')['status'] == 'boundary'
     check(home, 'GAMMA')
-    assert zk('up', ids['GAMMA'], ids['BETA'])['status'] == 'moved'
-    check(home[1:3] + home[:1] + home[3:], 'GAMMA')
-    assert zk('down', ids['BETA'], ids['GAMMA'])['status'] == 'moved'
-    check(home, 'BETA')
-    assert zk('down')['status'] == 'moved'
-    check([home[0], home[2], home[1], *home[3:]], 'BETA')
+    assert zk('move', gamma, ids['DELTA'], '-n', '-2')['status'] == 'moved'
+    check(home[2:4] + home[:2] + home[4:], 'DELTA')
+    assert zk('move', ids['DELTA'], gamma, '-n', '2')['status'] == 'moved'
+    check(home, 'GAMMA')
+    assert zk('move')['status'] == 'moved'
+    check([*home[:2], home[3], home[2], *home[4:]], 'GAMMA')
     print('whole-workspace swaps, tiled and floating membership, second output, and focus verified')
 PY

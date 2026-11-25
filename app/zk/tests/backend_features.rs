@@ -48,7 +48,7 @@ fn disabled_commands_explain_the_build_requirement_before_io() {
     if !cfg!(feature = "umbriel") {
         disabled(&["place", "--oneshot", "anchor"], "umbriel");
         disabled(&["oracle"], "umbriel");
-        disabled(&["rows", "up", "--socket", "/does/not/exist"], "umbriel");
+        disabled(&["rows", "move", "--socket", "/does/not/exist"], "umbriel");
     }
     if !cfg!(all(feature = "niri", feature = "kitty")) {
         let feature = if cfg!(feature = "niri") {

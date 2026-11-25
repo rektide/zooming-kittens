@@ -89,42 +89,50 @@ async fn list_sort_boundary_and_preview_are_workspace_only_reads() {
     let list = success(run(&["list"], vec![read("A B C D", "A")]).await);
     let ids: Vec<_> = list.as_array().unwrap().iter().map(|row| row["id"].as_str().unwrap()).collect();
     assert_eq!(ids, ["A", "B", "C", "D", "Z"]);
-    let boundary = success(run(&["down", "B", "Z"], vec![read("A B C D", "A")]).await);
+    let boundary = success(run(&["move", "B", "C", "-n", "2"], vec![read("A B C D", "A")]).await);
     assert_eq!(boundary["status"], "boundary");
-    assert_eq!(boundary["id"], "Z");
-    let preview = success(run(&["up", "C", "B", "--dry-run"], vec![read("A B C D", "A")]).await);
+    assert_eq!(boundary["id"], "C");
+    let preview = success(run(&["move", "D", "C", "-n", "-2", "--dry-run"], vec![read("A B C D", "A")]).await);
     assert_eq!(
         preview,
         json!({"status":"preview", "moves":[
-            {"id":"B", "output":"DP-1", "from":2, "to":1},
-            {"id":"C", "output":"DP-1", "from":3, "to":2}
+            {"id":"C", "output":"DP-1", "from":3, "to":1},
+            {"id":"D", "output":"DP-1", "from":4, "to":2}
         ]})
     );
 }
 
 #[tokio::test]
 async fn focused_workspace_needs_no_switch_and_selection_steps_from_leading_edge() {
-    let output = run(&["up"], vec![read("A B C D", "B"), step("workspace-move-up"), read("B A C D", "B")]).await;
+    let output = run(
+        &["move", "-n", "-1"],
+        vec![read("A B C D", "B"), step("workspace-move-up"), read("B A C D", "B")],
+    )
+    .await;
     assert_eq!(success(output)["status"], "moved");
     let output = run(
-        &["down", "B", "A"],
+        &["move", "B", "A", "-n", "+2"],
         vec![
             read("B A C D", "B"),
             switch(2),
             read("B A C D", "A"),
             step("workspace-move-down"),
             read("B C A D", "A"),
-            switch(1),
-            read("B C A D", "B"),
             step("workspace-move-down"),
-            read("C B A D", "B"),
+            read("B C D A", "A"),
+            switch(1),
+            read("B C D A", "B"),
+            step("workspace-move-down"),
+            read("C B D A", "B"),
+            step("workspace-move-down"),
+            read("C D B A", "B"),
         ],
     )
     .await;
     assert_eq!(
         success(output)["moves"],
         json!([
-            {"id":"A", "output":"DP-1", "from":2, "to":3}, {"id":"B", "output":"DP-1", "from":1, "to":2}
+            {"id":"A", "output":"DP-1", "from":2, "to":4}, {"id":"B", "output":"DP-1", "from":1, "to":3}
         ])
     );
 }
@@ -133,7 +141,7 @@ async fn focused_workspace_needs_no_switch_and_selection_steps_from_leading_edge
 async fn topology_or_focus_change_during_switch_prevents_the_move() {
     for (order, focus) in [("A B C D", "A"), ("A B D C", "B")] {
         error(
-            run(&["up", "B"], vec![read("A B C D", "A"), switch(2), read(order, focus)]).await,
+            run(&["move", "B", "-n", "-1"], vec![read("A B C D", "A"), switch(2), read(order, focus)]).await,
             "switch did not leave the expected order and focus",
         );
     }
@@ -156,7 +164,7 @@ async fn uncertainty_noop_and_unexpected_order_abort_the_tail() {
             (action.0.clone(), reply),
         ];
         script.extend(after.map(|(order, focus)| read(order, focus)));
-        let result = run(&["up", "B", "C", "D"], script).await;
+        let result = run(&["move", "B", "C", "D", "-n", "-1"], script).await;
         assert!(String::from_utf8_lossy(&result.stderr).contains("1/3 verified swaps"));
         error(result, reason);
     }
@@ -164,9 +172,54 @@ async fn uncertainty_noop_and_unexpected_order_abort_the_tail() {
 
 #[tokio::test]
 async fn invalid_selection_and_non_contiguous_order_are_rejected_before_any_action() {
-    error(run(&["up", "B", "missing"], vec![read("A B C", "B")]).await, "unknown workspace ID");
-    error(run(&["up", "B", "B"], vec![read("A B C", "B")]).await, "duplicate workspace ID");
+    error(run(&["move", "B", "missing"], vec![read("A B C", "B")]).await, "unknown workspace ID");
+    error(run(&["move", "B", "B"], vec![read("A B C", "B")]).await, "duplicate workspace ID");
     let (request, mut reply) = read("A B C", "B");
     reply.as_mut().unwrap()["ok"][1]["index"] = json!(2);
-    error(run(&["up"], vec![(request, reply)]).await, "non-contiguous or duplicate workspace indices");
+    error(run(&["move"], vec![(request, reply)]).await, "non-contiguous or duplicate workspace indices");
+}
+
+#[tokio::test]
+async fn shorthands_use_current_output_not_the_id_prefix_or_display_index() {
+    // A transferred workspace retains its original DP-3 prefix. DP-2 also has
+    // suffix 7, but is not preferred. Suffix 8 exists only off this output.
+    let native = |focus| {
+        let (request, mut reply) = read("DP-1:11 DP-3:7 DP-1:9", focus);
+        let rows = reply.as_mut().unwrap()["ok"].as_array_mut().unwrap();
+        rows[0]["id"] = json!("DP-2:7");
+        let mut other = rows[0].clone();
+        other["id"] = json!("DP-2:8");
+        other["index"] = json!(2);
+        other["active"] = json!(false);
+        rows.push(other);
+        (request, reply)
+    };
+    let moves = success(run(&["move", "7", "DP-2:7", "--dry-run"], vec![native("DP-1:11")]).await);
+    assert_eq!(
+        moves["moves"],
+        json!([
+            {"id":"DP-2:7", "output":"DP-2", "from":1, "to":2},
+            {"id":"DP-3:7", "output":"DP-1", "from":2, "to":3}
+        ])
+    );
+    assert_eq!(success(run(&["move", "DP-2:7", "--dry-run"], vec![native("")]).await)["status"], "preview");
+    error(run(&["move", "7"], vec![native("")]).await, "no preferred output");
+    error(run(&["move", "8"], vec![native("DP-1:11")]).await, "unknown workspace ID");
+    error(run(&["move", "7", "DP-3:7"], vec![native("DP-1:11")]).await, "duplicate workspace ID");
+    error(
+        run(&["move", "7"], vec![read("DP-1:7 DP-3:7 DP-1:9", "DP-1:7")]).await,
+        "ambiguous workspace ID suffix",
+    );
+}
+
+#[tokio::test]
+async fn zero_is_invalid_and_focus_loss_mid_distance_stops_after_the_verified_swap() {
+    error(run(&["move", "-n", "0"], vec![]).await, "invalid value '0'");
+    let result = run(
+        &["move", "-n", "-2"],
+        vec![read("A B C D", "C"), step("workspace-move-up"), read("A C B D", "A")],
+    )
+    .await;
+    assert!(String::from_utf8_lossy(&result.stderr).contains("1/2 verified swaps"));
+    error(result, "focus changed");
 }
