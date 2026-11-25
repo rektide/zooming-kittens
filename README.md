@@ -18,7 +18,7 @@ sources:
   - resource: opencode://ses_df5dda62affePm2p4FGEpM2rZ4
     title: Kubeless 0.42.0 adoption and corrected verification section
   - resource: opencode://ses_deb35da12ffeo4lWcavGbO4DbN
-    title: Add and deploy whole-workspace reordering with signed distances and monitor-local IDs
+    title: Add and deploy whole-workspace reordering with signed distances, monitor-local IDs, and implicit move
 ---
 
 # zooming-kittens
@@ -60,14 +60,15 @@ windows between workspaces or needing a daemon.
 
 ```sh
 zk rows list                                # sorted workspace IDs and names as JSON
-zk rows move -n -2                          # move the focused row up two slots
-zk rows move -n 2 4 5 --dry-run              # preview two slots down on the preferred monitor
+zk rows -n -2                               # move the focused row up two slots
+zk rows -n 2 4 5 --dry-run                   # preview two slots down on the preferred monitor
 zk rows move -n 2 DP-3:4 DP-3:5              # target full IDs from your own list
 ```
 
-On stock Umbriel, moving an inactive row first switches to it. See [workspace
-rows](doc/workspace-rows.md) for boundary behavior, verification, and the planned
-inline picker.
+`move` is optional when you give workspace IDs, `-n`, or `--dry-run`. Bare
+`zk rows` shows help without moving anything. On stock Umbriel, moving an
+inactive row first switches to it. See [workspace rows](doc/workspace-rows.md)
+for boundary behavior, verification, and the planned inline picker.
 
 ### Zoomer
 

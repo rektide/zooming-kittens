@@ -92,11 +92,11 @@ with ExitStack() as cleanup:
         assert locations() == membership
 
     gamma = ids['GAMMA'].rsplit(':', 1)[1]
-    assert zk('move', gamma, ids['DELTA'], '-n', '-2', '--dry-run')['status'] == 'preview'
+    assert zk(gamma, ids['DELTA'], '-n', '-2', '--dry-run')['status'] == 'preview'
     check(home, 'GAMMA')
     assert zk('move', gamma, ids['BETA'], '-n', '-2')['status'] == 'boundary'
     check(home, 'GAMMA')
-    assert zk('move', gamma, ids['DELTA'], '-n', '-2')['status'] == 'moved'
+    assert zk(gamma, ids['DELTA'], '-n', '-2')['status'] == 'moved'
     check(home[2:4] + home[:2] + home[4:], 'DELTA')
     assert zk('move', ids['DELTA'], gamma, '-n', '2')['status'] == 'moved'
     check(home, 'GAMMA')

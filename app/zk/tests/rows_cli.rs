@@ -223,3 +223,25 @@ async fn zero_is_invalid_and_focus_loss_mid_distance_stops_after_the_verified_sw
     assert!(String::from_utf8_lossy(&result.stderr).contains("1/2 verified swaps"));
     error(result, "focus changed");
 }
+
+#[tokio::test]
+async fn implicit_move_parses_like_explicit_move_without_touching_bare_invocations() {
+    let snapshot = || read("DP-1:11 DP-1:12 DP-1:13 DP-1:14", "DP-1:13");
+    for (args, explicit) in [
+        (vec!["-n", "-2", "13", "--dry-run"], vec!["move", "-n", "-2", "13", "--dry-run"]),
+        (vec!["12", "13", "--dry-run"], vec!["move", "12", "13", "--dry-run"]),
+        (vec!["--dry-run"], vec!["move", "--dry-run"]),
+    ] {
+        assert_eq!(success(run(&args, vec![snapshot()]).await), success(run(&explicit, vec![snapshot()]).await));
+    }
+    let result = run(
+        &["-n", "-1"],
+        vec![snapshot(), step("workspace-move-up"), read("DP-1:11 DP-1:13 DP-1:12 DP-1:14", "DP-1:13")],
+    )
+    .await;
+    assert_eq!(success(result)["status"], "moved");
+    error(run(&[], vec![]).await, "required arguments"); // Only --socket was supplied by the fixture.
+    error(run(&["-n", "0"], vec![]).await, "invalid value '0'");
+    error(run(&["list", "--dry-run"], vec![]).await, "unexpected argument");
+    error(run(&["-n", "2", "list"], vec![]).await, "put move arguments after");
+}

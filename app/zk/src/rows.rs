@@ -1,7 +1,7 @@
 //! Workspace moves planned from the workspace family alone.
 use std::{collections::BTreeSet, io, num::NonZeroIsize, path::PathBuf};
 
-use clap::{Args, Subcommand};
+use clap::{ArgGroup, Args, Subcommand};
 use serde::Serialize;
 use serde_json::{Value, json, value::RawValue};
 use winstate::{
@@ -12,12 +12,20 @@ use winstate::{
 use crate::umbriel_ipc::Native;
 
 #[derive(Debug, Args)]
+#[command(
+    arg_required_else_help = true,
+    subcommand_precedence_over_arg = true,
+    subcommand_negates_reqs = true,
+    group(ArgGroup::new("move_intent").args(["ids", "count", "dry_run"]).multiple(true).required(true))
+)]
 pub(crate) struct RowsCommand {
     /// Native Umbriel socket (otherwise use Umbriel discovery).
     #[arg(long, global = true)]
     socket: Option<PathBuf>,
+    #[command(flatten)]
+    implicit_move: MoveArgs,
     #[command(subcommand)]
-    operation: Operation,
+    operation: Option<Operation>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -34,9 +42,9 @@ struct MoveArgs {
     /// Omit IDs to move the focused workspace.
     #[arg(value_name = "WORKSPACE_ID")]
     ids: Vec<String>,
-    /// Signed number of slots: negative moves up, positive moves down.
-    #[arg(short = 'n', long = "count", default_value = "1", allow_negative_numbers = true, value_name = "SLOTS")]
-    count: NonZeroIsize,
+    /// Signed number of slots: negative moves up, positive moves down (default: 1).
+    #[arg(short = 'n', long = "count", allow_negative_numbers = true, value_name = "SLOTS")]
+    count: Option<NonZeroIsize>,
     /// Preview the swaps without switching or moving workspaces.
     #[arg(long)]
     dry_run: bool,
@@ -266,13 +274,21 @@ fn print_json(value: impl Serialize) -> io::Result<()> {
 }
 
 pub(crate) async fn run(cmd: RowsCommand) -> io::Result<()> {
+    let implicit = cmd.implicit_move;
+    if cmd.operation.is_some() && (!implicit.ids.is_empty() || implicit.count.is_some() || implicit.dry_run) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "put move arguments after `zk rows move`, or omit `move` entirely",
+        ));
+    }
     let native = Native::open(cmd.socket)?;
     let basis = read(&native).await?;
     let args = match cmd.operation {
-        Operation::List => return print_json(&basis.rows),
-        Operation::Move(args) => args,
+        Some(Operation::List) => return print_json(&basis.rows),
+        Some(Operation::Move(args)) => args,
+        None => implicit,
     };
-    let planned = match plan(&basis, &args.ids, args.count)? {
+    let planned = match plan(&basis, &args.ids, args.count.unwrap_or(NonZeroIsize::new(1).unwrap()))? {
         Plan::Boundary(row) => {
             return print_json(json!({"status":"boundary", "id":row.id, "output":row.output}));
         }

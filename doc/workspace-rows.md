@@ -8,7 +8,7 @@ author: model:openai/gpt-6.2-sol
 date: 2026-11-25
 sources:
   - resource: "opencode://ses_deb35da12ffeo4lWcavGbO4DbN"
-    title: Implement one-shot row reordering, signed distances, and monitor-local IDs
+    title: Implement one-shot row reordering with signed distances, monitor-local IDs, and implicit move
   - resource: /app/zk/src/rows.rs
     title: Planner, workspace-only read and checked execution
   - resource: /app/zk/tests/headless/umbriel_rows.sh
@@ -24,10 +24,15 @@ layout rule keyed by position can still apply at the new position.
 
 ```sh
 zk rows list
-zk rows move -n -2                    # focused workspace, two slots up
-zk rows move -n 2 4 5 --dry-run        # IDs 4 and 5 on the preferred monitor, two slots down
+zk rows -n -2                         # focused workspace, two slots up
+zk rows -n 2 4 5 --dry-run             # IDs 4 and 5 on the preferred monitor, two slots down
 zk rows move -n 2 DP-3:4 DP-3:5       # full IDs work across monitors
 ```
+
+`move` is optional when you give workspace IDs, `-n`, or `--dry-run`.
+Bare `zk rows` shows help; `--socket` alone does not select an action.
+Use `zk rows list` to inspect the stacks, or `zk rows move` with no further
+arguments to move the focused workspace down one slot.
 
 Use IDs from `list` (the example IDs are illustrative), not names or display
 indices. A bare ID like `4` matches the suffix of a workspace ID on Umbriel's
