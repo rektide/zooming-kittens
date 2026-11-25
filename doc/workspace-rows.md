@@ -8,7 +8,7 @@ author: model:openai/gpt-6.2-sol
 date: 2026-11-25
 sources:
   - resource: "opencode://ses_deb35da12ffeo4lWcavGbO4DbN"
-    title: Implement row reordering with signed distances, human ordinals, and native ID selectors
+    title: Implement row reordering with signed distances, human ordinals, native ID selectors, and bottom clamping
   - resource: /app/zk/src/rows.rs
     title: Planner, workspace-only read and checked execution
   - resource: /app/zk/tests/headless/umbriel_rows.sh
@@ -26,6 +26,7 @@ layout rule keyed by position can still apply at the new position.
 zk rows list
 zk rows -n -2                         # focused workspace, two slots up
 zk rows 4 5 -n 2 --dry-run             # fourth and fifth rows, two slots down
+zk rows 3 -n 12 --dry-run             # move down up to 12 slots, stopping at the bottom
 zk rows u:16 -n -2 --dry-run          # native ID suffix 16 on the preferred monitor
 zk rows u:DP-3:16 -n -2 --dry-run     # exact native ID, regardless of preferred monitor
 ```
@@ -51,21 +52,30 @@ With no selectors, `move` targets the active workspace on the preferred monitor.
 `umbriel` Cargo feature; it doesn't start or contact `zk oracle`.
 
 `-n` (`--count`) is a signed distance: negative moves up, positive moves down,
-and omitting it moves down one slot. Zero is invalid. Each selected workspace
-moves that many positions on **its own output**, preserving the relative order
-of selected rows and of their unselected neighbors. For example, moving `C`
-and `D` up two slots in `[A B C D]` yields `[C D A B]`. Order of selectors on the
-command line does not matter. If any selected row would cross its output's
-edge, **none** move. The command reports JSON:
+and omitting it moves down one slot. Zero is invalid. Moves stay within **each
+workspace's own output** and preserve the relative order of selected and
+unselected rows. Order of selectors on the command line does not matter.
+
+- **Down:** Move each selected workspace up to the requested distance. If
+  the count overshoots, selected rows pack against the bottom in their current
+  order. For example, moving `A` and `C` down 12 in `[A B C D]` yields
+  `[B D A C]`. An unnamed, unoccupied final row stays at the end: Umbriel
+  reserves that row in dynamic stacks, and the workspace reply does not
+  distinguish it from an empty numbered row in a fixed stack. Reordering does
+  not create a workspace or transfer its windows.
+- **Up:** If any selected workspace would cross its output's top, none move.
+
+The command reports JSON:
 
 - `list`: array of rows, ordered by output and one-based display index.
-- `preview` or `moved`: one entry per selected workspace with its full `id`,
+- `preview` or `moved`: one entry per workspace that changes position, with its full `id`,
   `output`, starting `from`, and final `to` indices.
-- `boundary`: zero writes, with the blocking `id` and `output`.
+- `boundary`: zero writes because the move is blocked at the top or no selected
+  row can move down, with an `id` and `output` at the boundary.
 
 Dry-run sends no action and doesn't change focus. It previews order, not the
-compositor's ability to apply the swap: Umbriel can decline a move across a
-reserved dynamic empty workspace even when it appears as an adjacent row.
+compositor's ability to apply the swap: for example, Umbriel can decline a move
+up across a reserved leading empty workspace.
 
 ## Focus and verification
 

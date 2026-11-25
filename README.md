@@ -62,6 +62,7 @@ windows between workspaces or needing a daemon.
 zk rows list                                # sorted workspace IDs and names as JSON
 zk rows -n -2                               # move the focused row up two slots
 zk rows 4 5 -n 2 --dry-run                   # preview moving the fourth and fifth rows down
+zk rows 3 -n 12 --dry-run                   # preview moving row 3 down, stopping at the bottom
 zk rows u:16 -n -2 --dry-run                # select native ID suffix 16 on the preferred monitor
 zk rows u:DP-3:16 -n -2 --dry-run           # select an exact native ID from your own list
 ```

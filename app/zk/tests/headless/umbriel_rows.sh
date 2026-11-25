@@ -19,7 +19,7 @@ follows_mouse = false
 [output.HEADLESS-1]
 workspaces = ["ALPHA", "BETA", "GAMMA", "DELTA"]
 [output.HEADLESS-2]
-workspaces = ["OTHER"]
+workspaces = "dynamic"
 CONFIG
 "$UMBRIEL" msg config-reload
 
@@ -52,9 +52,10 @@ def stop(p):
         p.wait()
 
 with ExitStack() as cleanup:
-    for name in ['OTHER', 'ALPHA', 'BETA', 'GAMMA']:
-        output = 'HEADLESS-2' if name == 'OTHER' else 'HEADLESS-1'
-        ctl('msg', 'workspace-switch', name, '--output', output)
+    for name, output, target in [('OTHER', 'HEADLESS-2', '1'), ('OTHER-B', 'HEADLESS-2', '2'),
+                                 ('OTHER-C', 'HEADLESS-2', '3'),
+                                 *((name, 'HEADLESS-1', name) for name in ['ALPHA', 'BETA', 'GAMMA'])]:
+        ctl('msg', 'workspace-switch', target, '--output', output)
         for role in ([name, 'BETA-second', 'BETA-float'] if name == 'BETA' else [name]):
             p = sp.Popen([os.environ['UMBRIEL_UNMAP_CLIENT'], role, '240', '160'],
                          env=dict(os.environ, APP_ID='zk.rows.' + role, FOLLOW_CONFIGURES='1'))
@@ -101,6 +102,22 @@ with ExitStack() as cleanup:
     assert zk('move', '2', gamma, '-n', '2')['status'] == 'moved'
     check(home, 'GAMMA')
     assert zk('move')['status'] == 'moved'
-    check([*home[:2], home[3], home[2], *home[4:]], 'GAMMA')
-    print('whole-workspace swaps, tiled and floating membership, second output, and focus verified')
+    home_after = [*home[:2], home[3], home[2], *home[4:]]
+    check(home_after, 'GAMMA')
+
+    assert len(other) == 4, starting
+    end = next(r for r in starting if r['id'] == other[-1])
+    assert not end['occupied'] and not end['named'], end
+    target = 'u:' + other[0]
+    moves = [{'id': other[0], 'output': 'HEADLESS-2', 'from': 1, 'to': 3}]
+    assert zk(target, '-n', '12', '--dry-run') == {'status': 'preview', 'moves': moves}
+    check(home_after, 'GAMMA')
+    assert zk(target, '-n', '12') == {'status': 'moved', 'moves': moves}
+    ctl('settle')
+    order = rows()
+    assert [r['id'] for r in order if r['output'] == 'HEADLESS-1'] == home_after, order
+    assert [r['id'] for r in order if r['output'] == 'HEADLESS-2'] == other[1:3] + other[:1] + other[3:], order
+    assert [r['id'] for r in order if r['focused']] == [other[0]], order
+    assert locations() == membership
+    print('whole-workspace swaps, overshoot above the dynamic empty row, and unchanged membership verified')
 PY

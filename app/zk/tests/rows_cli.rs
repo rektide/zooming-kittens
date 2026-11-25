@@ -89,9 +89,9 @@ async fn list_sort_boundary_and_preview_are_workspace_only_reads() {
     let list = success(run(&["list"], vec![read("A B C D", "A")]).await);
     let ids: Vec<_> = list.as_array().unwrap().iter().map(|row| row["id"].as_str().unwrap()).collect();
     assert_eq!(ids, ["A", "B", "C", "D", "Z"]);
-    let boundary = success(run(&["move", "2", "3", "-n", "2"], vec![read("A B C D", "A")]).await);
+    let boundary = success(run(&["move", "2", "3", "-n", "-2"], vec![read("A B C D", "A")]).await);
     assert_eq!(boundary["status"], "boundary");
-    assert_eq!(boundary["id"], "C");
+    assert_eq!(boundary["id"], "B");
     let preview = success(run(&["move", "4", "3", "-n", "-2", "--dry-run"], vec![read("A B C D", "A")]).await);
     assert_eq!(
         preview,
@@ -100,6 +100,34 @@ async fn list_sort_boundary_and_preview_are_workspace_only_reads() {
             {"id":"D", "output":"DP-1", "from":4, "to":2}
         ]})
     );
+}
+
+#[tokio::test]
+async fn overshoot_packs_selected_rows_before_the_trailing_empty_and_verifies_only_needed_swaps() {
+    let dynamic = |order, focused| {
+        let (req, mut reply) = read(order, focused);
+        for row in reply.as_mut().unwrap()["ok"].as_array_mut().unwrap() {
+            if row["id"] == "E" {
+                row["named"] = json!(false);
+                row["occupied"] = json!(false);
+                row["window_count"] = json!(0);
+            }
+        }
+        (req, reply)
+    };
+    let initial = || dynamic("A B C D E", "B");
+    let script = || vec![initial(), step("workspace-move-down"), dynamic("A C B D E", "B")];
+    let expected = json!([{"id":"B", "output":"DP-1", "from":2, "to":3}]);
+    let preview = success(run(&["2", "4", "-n", "12", "--dry-run"], vec![initial()]).await);
+    assert_eq!(preview, json!({"status":"preview", "moves":expected}));
+    let actual = success(run(&["2", "4", "-n", "12"], script()).await);
+    assert_eq!(actual, json!({"status":"moved", "moves":expected}));
+    let at_bottom = success(run(&["4", "5", "-n", "12"], vec![initial()]).await);
+    assert_eq!(at_bottom["status"], "boundary");
+    let mixed = success(run(&["2", "5", "-n", "12", "--dry-run"], vec![initial()]).await);
+    assert_eq!(mixed["moves"], json!([{"id":"B", "output":"DP-1", "from":2, "to":4}]));
+    let fixed = success(run(&["2", "4", "-n", "12", "--dry-run"], vec![read("A B C D", "B")]).await);
+    assert_eq!(fixed["moves"], expected);
 }
 
 #[tokio::test]

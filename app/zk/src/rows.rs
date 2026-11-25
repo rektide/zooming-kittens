@@ -48,7 +48,7 @@ struct MoveArgs {
     /// Omit rows to move the focused workspace.
     #[arg(value_name = "ROW")]
     selectors: Vec<Selector>,
-    /// Signed number of slots: negative moves up, positive moves down (default: 1).
+    /// Signed slots: negative moves up; positive moves down, stopping at the bottom (default: 1).
     #[arg(short = 'n', long = "count", allow_negative_numbers = true, value_name = "SLOTS")]
     count: Option<NonZeroIsize>,
     /// Preview the swaps without switching or moving workspaces.
@@ -90,6 +90,8 @@ struct Row {
     active: bool,
     focused: bool,
     window_count: Option<u32>,
+    #[serde(skip)]
+    trailing_empty_candidate: bool,
 }
 
 struct Snapshot {
@@ -158,6 +160,7 @@ async fn read(native: &Native) -> io::Result<Snapshot> {
                 active: row.is_active_on_output(),
                 focused: row.is_focused(),
                 window_count: row.native().window_count,
+                trailing_empty_candidate: !row.native().named && !row.native().occupied,
             })
             .collect(),
     )
@@ -226,6 +229,35 @@ fn select(basis: &Snapshot, selectors: &[Selector]) -> io::Result<BTreeSet<usize
 fn plan<'a>(basis: &'a Snapshot, selectors: &[Selector], distance: NonZeroIsize) -> io::Result<Plan<'a>> {
     let slots = select(basis, selectors)?;
     let mut moves = Vec::with_capacity(slots.len());
+    if distance.get() > 0 {
+        let bottommost = &basis.rows[*slots.last().expect("nonempty selection")];
+        let mut output = "";
+        let mut limit = 0;
+        for from in slots.into_iter().rev() {
+            let row = &basis.rows[from];
+            if row.output != output {
+                output = &row.output;
+                limit = from + basis.rows[from..].partition_point(|r| r.output == output) - 1;
+                // Stock refuses a final anonymous empty row in dynamic mode.
+                // The workspace family cannot distinguish it from an empty
+                // numbered static slot, so leave that row at the end.
+                if basis.rows[limit].trailing_empty_candidate {
+                    if from == limit {
+                        limit = limit.saturating_sub(1);
+                        continue;
+                    }
+                    limit -= 1;
+                }
+            }
+            let to = from.saturating_add_signed(distance.get()).min(limit);
+            if from != to {
+                moves.push((from, to));
+            }
+            // Keep the next selected row ahead of this one's destination.
+            limit = to.saturating_sub(1);
+        }
+        return Ok(if moves.is_empty() { Plan::Boundary(bottommost) } else { Plan::Moves(moves) });
+    }
     for from in slots {
         let row = &basis.rows[from];
         let to = from
@@ -235,11 +267,6 @@ fn plan<'a>(basis: &'a Snapshot, selectors: &[Selector], distance: NonZeroIsize)
             return Ok(Plan::Boundary(row));
         };
         moves.push((from, to));
-    }
-    // Take the leading row to its destination first so it clears the way for
-    // the selected rows behind it. This also avoids switching focus per step.
-    if distance.get() > 0 {
-        moves.reverse();
     }
     Ok(Plan::Moves(moves))
 }
