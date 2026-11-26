@@ -21,7 +21,7 @@ tokio-stream = { version = "0.1", optional = true }
 zk-desktop = { path = "../../desktop/model", optional = true }
 zk-niri = { path = "../../desktop/niri", optional = true }
 zk-umbriel = { path = "../../desktop/umbriel", optional = true }
-winstate = { path = "../../../winstate", default-features = false, features = ["umbriel-watch"], optional = true }
+winstate = { path = "../../../winstate/interface/api", default-features = false, features = ["umbriel-watch"], optional = true }
 winstate-ipc = { path = "../../../winstate/transport/ipc", optional = true }
 handle-off-unix-rights = { path = "../../../handle-off/handles/unix-rights", optional = true }
 rustix = { version = "1", features = ["net", "process"], optional = true }

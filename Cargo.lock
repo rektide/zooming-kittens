@@ -1691,32 +1691,36 @@ dependencies = [
 
 [[package]]
 name = "winstate"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
- "serde",
- "thiserror 2.0.21",
- "tokio",
- "tokio-stream",
- "umbriel-client",
- "umbriel-protocol",
  "winstate-core",
+ "winstate-live",
  "winstate-umbriel",
 ]
 
 [[package]]
 name = "winstate-core"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "winstate-ipc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
+name = "winstate-live"
+version = "0.2.0"
+dependencies = [
+ "tokio",
+ "tokio-stream",
+ "winstate-core",
+]
+
+[[package]]
 name = "winstate-umbriel"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -1725,6 +1729,7 @@ dependencies = [
  "umbriel-protocol",
  "winstate-core",
  "winstate-ipc",
+ "winstate-live",
 ]
 
 [[package]]
