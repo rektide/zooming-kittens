@@ -261,10 +261,10 @@ compositor's actual qualified stock capabilities and the acceptance record;
 explicit conditional mode still requires its native allocation extension.
 
 To run both policies today, launch Zoomer and Longcat separately. The
-[shared Oracle proposal](design/oracle/sketch0.gpt62a.md) describes a single
-service for both, with either an embedded WinState source or a connection to
-a resident Oracle. Neither the combined service nor that Varlink interface
-is available in the current executable.
+[shared Oracle proposal](design/oracle/README.md) describes a single
+service for both, with Longcat beside the WinState source and the same focus
+feed available to Zoomer in-process or over Varlink. Neither the combined
+service nor that Varlink interface is available in the current executable.
 
 ## Architecture
 

@@ -23,6 +23,8 @@ sources:
 
 # One Oracle, independent Zoomer and Longcat controllers
 
+**Design return:** [Astra's deeper design](architecture0.ast62h.md) selects source-hosted Longcat execution; the [deployment overview](README.md) explains how this refines the remote mode sketched below.
+
 Today `zk oracle` can tell `zk place` where two windows are. The useful idea to keep is that **one owner observes the desktop; many callers can ask questions of the same observation**. Promote that owner and its views to a Rust library. Run exactly the same controllers against an embedded handle or a resident Oracle client. A combined `zk` service constructs two controllers and gives each a subscription. Neither controller should need to know which process owns the compositor connection.
 
 ```text

@@ -1,0 +1,36 @@
+---
+type: DesignOverview
+title: A shared Oracle for Zoomer, Longcat and desktop readers
+description: Reading guide and deployment choices, including how a remote Longcat command could use a control-enabled resident.
+resource: /design/oracle/README.md
+status: proposed
+author: model:openai/gpt-6.2-astra
+date: 2026-11-26
+sources:
+  - resource: "opencode://ses_de8d5392fffeAq1N9nBVfnWGtH"
+    title: Reviewed the design and mapped the requested remote Longcat deployment onto hosted execution
+  - resource: sketch0.gpt62a.md
+    title: Initial sketch of the shared library and two deployments
+  - resource: architecture0.ast62h.md
+    title: Astra's source-grounded design for observations and hosted controller execution
+---
+
+# Shared Oracle
+
+Start with the [initial sketch](sketch0.gpt62a.md). It asks whether both controllers can share a WinState feed and what each would need from it. [Astra's deeper design](architecture0.ast62h.md) answers: **give embedded and Varlink clients the same observations; run an executing Longcat beside the native feed.** An edit can already be installed at the resident while a remote reader still sees the previous layout. Keeping Longcat's final check, command receipt and refresh in the owning process closes that particular race. It cannot lock the compositor against a later edit.
+
+| Desired setup | Proposed arrangement |
+|---|---|
+| A standalone controller | Zoomer or Longcat embeds the shared library and owns its live source. |
+| Clients of a resident | Zoomer follows ordered focus and drives local Kitty. A read-only program such as Umbriations can instead watch just the latest focus. A control-enabled resident can also run Longcat. |
+| One service for both | One host starts Zoomer and Longcat with independent queues and shutdown budgets, using one native subscription. It may publish those same observations to other programs. |
+
+## What would `zk longcat --oracle remote` do?
+
+The [hosted design](architecture0.ast62h.md#running-the-controllers) supports a resident **configured at startup** to run Longcat. That lets us deliver shared execution without first designing remote lifecycle control. To also support launching Longcat *from* a client, the next interface could be a small, opt-in Varlink service for named controller profiles:
+
+- `Status(profile)` returns the resident instance, profile generation, run ID if any, and state. `Start(profile, expectedInstance, expectedGeneration)` starts the resident's configured driver only if the profile is still stopped at that generation. Identical concurrent requests cannot create two writers. A lost reply is resolved with `Status`.
+- A run belongs to the resident. Closing the requesting CLI leaves it running. An explicit `Stop(instance, runId)` stops only that run and reports whether cleanup completed; an old client cannot stop its replacement. On a resident restart, look up the new state rather than resubmitting an old start or pending resize.
+- A combined remote launcher would check both capabilities before enabling either controller. It would report local Zoomer and resident Longcat status separately; starting across two processes is not atomic. A read-only resident cannot satisfy an executing Longcat request. Clients never send a sequence of native resize commands through this interface.
+
+The first useful test is smaller than any of these deployment changes: give one embedded reader and one zlink reader the same `A → B → A` trace from a single stock observation subscription. Stall one and check that it reports a gap while the other continues. The [acceptance sequence](architecture0.ast62h.md#what-would-justify-switching-the-defaults) then covers real controllers, backend-specific effects and the combined host. The [placement guide](../../doc/placement.md) describes the narrower oracle that runs today.

@@ -116,10 +116,11 @@ the [WinState consumer account](file:///home/rektide/src/winstate/doc/consumer/z
 tracks shared API changes and remaining needs. Longcat and Zoomer still use
 their domain adapters below.
 
-The [shared Oracle sketch](design/oracle/sketch0.gpt62a.md) proposes moving
-both controllers onto WinState observations: embed the owner, connect to one
-over Varlink, or run both controllers in one service. The existing placement
-daemon described above serves lookups only.
+The [shared Oracle design](design/oracle/README.md) proposes moving both
+controllers onto WinState observations. Embedded and Varlink clients get the
+same read contract; an executing Longcat stays beside the source to check
+that its layout is still current. A single service can host both controllers.
+The existing placement daemon described above serves lookups only.
 
 Both native adapters return a source owner and bounded observer. Keep the source
 alive while using the observer; explicitly await `shutdown()` to join cleanup.
