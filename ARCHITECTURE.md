@@ -6,6 +6,8 @@ resource: ARCHITECTURE.md
 status: maintained
 generated: { at: 2026-10-15, by: 'model:openai/gpt-6-astra#high' }
 sources:
+  - resource: "opencode://ses_de8d5392fffeAq1N9nBVfnWGtH"
+    title: Connect the implemented placement oracle to the proposed shared controller runtime
   - resource: opencode://ses_df43b4a02ffeEpV2bC82q2fYyF
     title: Compose resident and one-shot WinState observation with client-side placement
   - resource: opencode://ses_e310ffa7fffeeG5JUHl4w0WCiE
@@ -113,6 +115,11 @@ The [placement contract](doc/placement.md) includes the handle-off JSON exchange
 the [WinState consumer account](file:///home/rektide/src/winstate/doc/consumer/zooming-kittens.md)
 tracks shared API changes and remaining needs. Longcat and Zoomer still use
 their domain adapters below.
+
+The [shared Oracle sketch](design/oracle/sketch0.gpt62a.md) proposes moving
+both controllers onto WinState observations: embed the owner, connect to one
+over Varlink, or run both controllers in one service. The existing placement
+daemon described above serves lookups only.
 
 Both native adapters return a source owner and bounded observer. Keep the source
 alive while using the observer; explicitly await `shutdown()` to join cleanup.

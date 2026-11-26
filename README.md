@@ -5,6 +5,8 @@ description: Compositor-driven window sizing and terminal font automation.
 resource: README.md
 status: maintained
 sources:
+  - resource: "opencode://ses_de8d5392fffeAq1N9nBVfnWGtH"
+    title: Distinguish the proposed combined Oracle service from today's generated units
   - resource: opencode://ses_df43b4a02ffeEpV2bC82q2fYyF
     title: Use WinState for anchor-relative placement and serve the layout over handle-off
   - resource: opencode://ses_e310ffa7fffeeG5JUHl4w0WCiE
@@ -257,6 +259,12 @@ the unit; it does not install or start it. Bare `generate-systemd --output` reta
 the font-tracker service. Remove `--dry-run` only after checking the intended
 compositor's actual qualified stock capabilities and the acceptance record;
 explicit conditional mode still requires its native allocation extension.
+
+To run both policies today, launch Zoomer and Longcat separately. The
+[shared Oracle proposal](design/oracle/sketch0.gpt62a.md) describes a single
+service for both, with either an embedded WinState source or a connection to
+a resident Oracle. Neither the combined service nor that Varlink interface
+is available in the current executable.
 
 ## Architecture
 
