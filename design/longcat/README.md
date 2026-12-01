@@ -4,11 +4,11 @@ title: Bringing Longcat back
 description: Window-sizing work, upstream research and separately tracked activity and entity integrations.
 resource: design/longcat/README.md
 status: active
-updated: { at: 2026-11-25, by: 'model:openai/gpt-6.2-sol' }
+updated: { at: 2026-12-02, by: 'model:openai/gpt-6.2-sol' }
 generated: { at: 2026-10-22, by: 'model:openai/gpt-6-astra#medium' }
 sources:
   - resource: opencode://ses_deb909430ffe3W55mmiKsHkUOJ
-    title: Confirm both quiet-navigation defaults and focused-float scope; file the feature work
+    title: Confirm quiet-navigation defaults, focused-float scope, and workspace-switch behavior for the redesign
   - resource: quiet-navigation0.gpt62am.md
     title: Astra medium proposal for separating focus from resize permission
   - resource: opencode://ses_e310e7816ffeno1fBCUgYLykPq
@@ -108,16 +108,21 @@ user selected **both settings on by default**, with independent opt-outs:
   floater does not block tiled navigation. Continue observing and account for
   commands already submitted.
 - **Sticky columns** (`zk-longcat-quiet-nav-sticky-columns`): moving from A2 to
-  B1 leaves A and B as they are. Moving from B1 to B2 can resize B alone, whether
+  B1 leaves A and B as they are. Switching workspaces, including returning to a
+  previously visited workspace, also sends no resize or restore commands. Moving
+  from B1 to B2 within the same workspace and column can resize B alone, whether
   focus moved by keyboard or mouse. Returning from a floater only arms the
   current tile; it doesn't replay earlier resizing. Opt out to follow-focus
   sizing; disabling both settings restores the legacy policy.
 
 [Astra medium's architecture proposal](quiet-navigation0.gpt62am.md) separates
 desktop focus from permission to resize. Use live column membership rather
-than a saved pixel cache, and assert **zero new resize submissions** on lateral
-travel so a resize-and-restore cycle cannot pass unnoticed. The confirmed
-defaults and focused-only scope above supersede the draft's open alternatives.
+than a saved pixel cache. Stock Feedback already observes multiple columns while
+running one resize attempt at a time. Scope the focus cursor to the workspace so
+the same column ordinal on another workspace cannot inherit resize permission.
+Keep **zero new resize submissions** on column and workspace switches as a
+requirement for the redesign, not a reason to rush a patch to the current runner.
+The confirmed behavior above supersedes the draft's open alternatives.
 The initial behavior covers vertical columns; rotated-stack behavior and
 whether to restore on shutdown outside a float hold were not user decisions.
 
