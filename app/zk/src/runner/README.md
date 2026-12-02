@@ -6,6 +6,8 @@ resource: app/zk/src/runner/README.md
 status: implemented
 generated: { at: 2026-10-15, by: 'model:openai/gpt-6.1-sol#medium' }
 sources:
+  - resource: opencode://ses_dc637a79fffenejM95D47UYx8a
+    title: Route workspace-scoped sticky navigation through existing stock Feedback planning and send admission
   - resource: opencode://ses_e310e7816ffeno1fBCUgYLykPq
     title: Fix live-discovered two-axis resize snapback by separating preference context from execution geometry; verify quietness, pending receipt safety and native corner drag
   - resource: opencode://ses_e32a69b8cffeuqz3k5ZZz9V1oM
@@ -68,8 +70,21 @@ is the horizontal secondary minimum (both default 60). Stock uses
 Episode routes do not learn resizes. It is **not** the convergence deadline.
 `--convergence-timeout-ms` is independent;
 `--shutdown-timeout-ms` bounds conditional restoration and pending-receipt drain.
+For stock Umbriel only, `--focus-sizing sticky-columns|follow-focus` overrides
+`ZK_LONGCAT__FOCUS_SIZING`, then `[longcat].focus_sizing`, then the
+`sticky-columns` default. Generated units carry only explicitly set values.
 
 ## Stock Feedback composition
+
+Sticky sizing arms on the first reliable tiled focus in a column, then grants
+one goal on a row-to-row move within that same column, on either supported axis.
+The permission uses live source/epoch, workspace, group, and ordered membership,
+not saved pixels; a lateral/workspace move, a floater, or lost evidence cancels
+the unsent work. Unknown or transitional placement merely rearms on recovery.
+The runner keeps real focus, quiet manual guidance, and already-submitted
+command evidence. Sticky shutdown drains but does not restore. JSONL records
+the effective `focus_sizing` and reports `NavigationHold` when no sizing goal
+is authorized. `follow-focus` retains the former emphasis and neutral restores.
 
 `feedback.rs` joins the full live census (including unsupported windows) to pure
 `zk_longcat::Feedback`. Source/epoch-qualified identities retain neutral weights,
@@ -331,7 +346,9 @@ occur in epoch 2 before continued native execution. It does not synthesize event
 The full check took 70.28s and 70.58s (over the native harness's advisory eight-second budget,
 within its 120s cap). Each run preserves JSONL, client/compositor logs and config
 under `.test-agent/longcat-feedback-e/native.*`. `ZK_STOCK_CASE` optionally selects
-`basic`, `churn`, `matrix` or `reconnect`; omission runs all. Full details and honest
+`sticky`, `basic`, `churn`, `matrix` or `reconnect`; omission runs all. `sticky`
+uses the default policy; the older scenarios explicitly run `follow-focus`.
+Full details and honest
 remaining limits: [E receipt](../../../../design/longcat/implementation-e0.gpt61s.md).
 No running desktop, installed service or compositor source was changed.
 

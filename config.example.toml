@@ -99,9 +99,11 @@ step_size = 1.0
 #   - Active window receives active / (active + other) of the content budget.
 #   - Siblings share the remainder in their baseline-relative proportions.
 # Taffy applies constraints and conserving integer rounding.
-# Stock Umbriel yields during movement, accepts quiet resize guidance, and
-# restores current neutral preferences on blur/shutdown. Niri and explicit
-# conditional Umbriel retain immutable-baseline restoration instead.
+# Stock Umbriel yields during movement and accepts quiet resize guidance.
+# Sticky columns only resize after focus moves within a column, leaving achieved
+# sizes on column/workspace switches and shutdown. Use "follow-focus" for the
+# previous behavior (including neutral restores). Episode routes are unchanged.
+focus_sizing = "sticky-columns"
 
 # Positive finite relative weight for the active window (default: 0.7)
 active_height_proportion = 0.7

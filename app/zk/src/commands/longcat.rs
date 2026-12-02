@@ -1,4 +1,4 @@
-use crate::config::{Config, LongcatConfig};
+use crate::config::{Config, FocusSizing, LongcatConfig};
 use clap::{Args, ValueEnum};
 use std::{io, path::PathBuf};
 
@@ -37,6 +37,9 @@ pub struct LongcatCommand {
     pub minimum_height: Option<i32>,
     #[arg(long)]
     pub minimum_width: Option<i32>,
+    /// Stock Umbriel sizing policy (default: sticky-columns).
+    #[arg(long, value_enum)]
+    pub focus_sizing: Option<FocusSizing>,
     /// Quiet interval before stock acquisition or resize guidance.
     #[arg(long)]
     pub resize_debounce_ms: Option<u64>,
@@ -55,6 +58,9 @@ pub struct LongcatCommand {
 
 impl LongcatCommand {
     pub fn compose(&self, mut config: LongcatConfig) -> io::Result<LongcatConfig> {
+        if let Some(value) = self.focus_sizing {
+            config.focus_sizing = value;
+        }
         if let Some(value) = self.active_height_proportion {
             config.active_height_proportion = value;
         }

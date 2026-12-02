@@ -115,7 +115,8 @@ def invariants(ids, axis="vertical"):
 
 
 class Run:
-    def __init__(self, name, timeout=4000, debounce=500, endpoint=SOCKET):
+    def __init__(self, name, timeout=4000, debounce=500, endpoint=SOCKET,
+                 sizing=("--focus-sizing", "follow-focus")):
         self.rows = []
         self.lock = threading.Lock()
         self.name = name
@@ -128,6 +129,7 @@ class Run:
             "--socket", str(endpoint), "--minimum-height", "60", "--minimum-width", "60",
             "--resize-debounce-ms", str(debounce),
             "--convergence-timeout-ms", str(timeout), "--shutdown-timeout-ms", "5000",
+            *sizing,
         ], env=env, stdout=subprocess.PIPE, stderr=self.error, text=True)
         self.reader = threading.Thread(target=self.read, daemon=True)
         self.reader.start()
@@ -691,8 +693,57 @@ def reconnect():
     clear()
 
 
+def sticky():
+    configure()
+
+    def pair(prefix):
+        ids = [spawn(f"zk-stock-{prefix}-{i}") for i in range(2)]
+        action("window-consume-left")
+        settle()
+        assert len({w["column"] for w in group(ids)}) == 1, group(ids)
+        return ids
+
+    action("workspace-switch", 1)
+    a = pair("sticky-a")
+    anchor = spawn("zk-stock-sticky-anchor")
+    action("workspace-switch", 2)
+    b = pair("sticky-b")
+    action("window-modify-height-down", "0.08", "--window", group(b)[0]["id"])
+    settle()
+    assert group(a)[0]["column"] == group(b)[0]["column"]
+    a_before, b_before = extents(a), extents(b)
+    assert a_before != b_before, (a_before, b_before)
+    action("workspace-switch", 1)
+    a0, a1 = [w["id"] for w in group(a)]
+    focus(a0)
+    run = Run("sticky", debounce=80, sizing=())
+    run.await_row(lambda r: r.get("focus_sizing") == "sticky-columns"
+                  and r["counters"]["acquisitions"] >= 1)
+    for command in (lambda: focus(anchor), lambda: focus(a0),
+                    lambda: action("workspace-switch", 2), lambda: action("workspace-switch", 1)):
+        command()
+        settle()
+        time.sleep(.2)
+        assert not intentions(run), run.failure()
+        assert (extents(a), extents(b)) == (a_before, b_before)
+    assert active_id() == a0
+    focus(a1)
+    attempt = run.completed("text:" + a1)
+    check_vector(attempt, a)
+    assert intentions(run) and extents(b) == b_before
+    achieved = extents(a)
+    count = len(intentions(run))
+    run.stop()
+    assert len(intentions(run)) == count
+    assert (extents(a), extents(b)) == (achieved, b_before)
+    print("sticky workspace switch preserved", a_before, b_before, "then sized A alone", achieved, flush=True)
+    clear()
+
+
 selected = os.environ.get("ZK_STOCK_CASE", "all")
-assert selected in ("all", "basic", "churn", "matrix", "reconnect"), selected
+assert selected in ("all", "basic", "churn", "matrix", "reconnect", "sticky"), selected
+if selected in ("all", "sticky"):
+    sticky()
 if selected in ("all", "basic"):
     basic()
 if selected in ("all", "churn"):

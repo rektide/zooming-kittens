@@ -61,6 +61,8 @@ pub struct Feedback {
     phase: FeedbackPhase,
     restore_requested: bool,
     lost: bool,
+    sizing: SizingPermission,
+    transition_used: bool,
 }
 
 impl Feedback {
@@ -86,6 +88,8 @@ impl Feedback {
             phase: FeedbackPhase::Unavailable,
             restore_requested: false,
             lost: false,
+            sizing: SizingPermission::FollowFocus,
+            transition_used: false,
         })
     }
 
@@ -160,6 +164,18 @@ impl Feedback {
     pub fn observe(
         &mut self,
         input: FeedbackInput,
+        now_ms: u64,
+    ) -> Result<FeedbackDecision, FeedbackError> {
+        self.observe_with_sizing(input, SizingPermission::FollowFocus, now_ms)
+    }
+
+    /// Install both capture and write permission without changing real focus.
+    /// A row transition can open one goal only, but permits its sequential edges
+    /// until superseded. Observation and receipt ownership survive a hold.
+    pub fn observe_with_sizing(
+        &mut self,
+        input: FeedbackInput,
+        sizing: SizingPermission,
         now_ms: u64,
     ) -> Result<FeedbackDecision, FeedbackError> {
         self.check_clock(now_ms)?;
@@ -286,6 +302,13 @@ impl Feedback {
             self.groups.push(state);
         }
         self.input = Some(input);
+        if self.sizing != sizing {
+            self.stop(AttemptEnd::Retired(
+                RetirementReason::SizingPermissionChanged,
+            ));
+            self.sizing = sizing;
+            self.transition_used = false;
+        }
         self.reconsider(now_ms)
     }
 
@@ -306,6 +329,13 @@ impl Feedback {
                     FeedbackPhase::Unavailable
                 };
                 return Ok(self.wait(phase, WaitReason::PendingCommand));
+            }
+            if self
+                .current
+                .as_ref()
+                .is_some_and(|a| now_ms < a.goal.deadline_ms && self.navigation_response_pending(a))
+            {
+                return Ok(self.wait(FeedbackPhase::Unavailable, WaitReason::PositionResponse));
             }
             self.finalize(now_ms);
             return Ok(self.wait(self.phase, WaitReason::Completion));
@@ -375,6 +405,13 @@ impl Feedback {
         }
         self.acquire_and_learn(now_ms);
         self.clear_changed_limitations();
+        if self.sizing != SizingPermission::FollowFocus
+            && (self.restore_requested
+                || self.sizing == SizingPermission::Hold
+                || self.transition_used)
+        {
+            return Ok(self.wait(FeedbackPhase::Ready, WaitReason::NavigationHold));
+        }
         let input = self.input.as_ref().expect("current input");
         if input.focus == Focus::Unknown && !self.restore_requested {
             return Ok(self.wait(FeedbackPhase::Unavailable, WaitReason::FocusUnknown));
@@ -390,6 +427,12 @@ impl Feedback {
         for index in order {
             let state = &self.groups[index];
             if !eligible(&state.observed) {
+                continue;
+            }
+            if !self.sizing_allows(
+                &state.observed.key,
+                active(input, &state.observed, self.restore_requested).as_deref(),
+            ) {
                 continue;
             }
             if state.yielding.is_some() {
@@ -415,6 +458,7 @@ impl Feedback {
             let targets = match solve(&inputs, self.policy.active_share) {
                 Ok(targets) => targets,
                 Err(error) => {
+                    self.transition_used = true;
                     self.phase = FeedbackPhase::Limited;
                     return Ok(FeedbackDecision::Infeasible {
                         group: inputs.group,
@@ -432,6 +476,7 @@ impl Feedback {
                     geometry: state.observed.clone(),
                     emphasized: inputs.active,
                 });
+                self.transition_used = true;
                 continue;
             }
             // An uncalibrated projection can acquire preferences, but it cannot
@@ -452,6 +497,7 @@ impl Feedback {
                 geometry_tolerance: self.policy.geometry_tolerance,
             };
             self.next_attempt += 1;
+            self.transition_used = true;
             self.counters.attempts += 1;
             self.current = Some(FeedbackAttempt {
                 goal: goal.clone(),
@@ -498,6 +544,10 @@ impl Feedback {
         };
         if attempt.goal.id != attempt_id
             || attempt.stopping.is_some()
+            || !self.sizing_allows(
+                &attempt.goal.inputs.group,
+                attempt.goal.inputs.active.as_deref(),
+            )
             || attempt.pending().is_some()
             || attempt.commands.last().is_some_and(|e| {
                 e.response.is_none() || !matches!(e.outcome, Some(CommandOutcome::Handled))
@@ -664,7 +714,7 @@ impl Feedback {
         let goal_deadline = self
             .current
             .as_ref()
-            .filter(|a| a.stopping.is_none())
+            .filter(|a| a.stopping.is_none() || self.navigation_response_pending(a))
             .map(|a| a.goal.deadline_ms);
         let quiet = self
             .groups
@@ -691,6 +741,35 @@ impl Feedback {
     fn wait(&mut self, phase: FeedbackPhase, reason: WaitReason) -> FeedbackDecision {
         self.phase = phase;
         FeedbackDecision::Wait { phase, reason }
+    }
+
+    fn sizing_allows(&self, group: &GroupKey, active: Option<&str>) -> bool {
+        match &self.sizing {
+            SizingPermission::FollowFocus => true,
+            SizingPermission::Hold => false,
+            SizingPermission::RowTransition { group: allowed, .. } => {
+                !self.restore_requested && active.is_some() && group == allowed
+            }
+        }
+    }
+
+    // Preserve the actual response if it follows the reply during retirement;
+    // never wait past the original attempt deadline or across lost geometry.
+    fn navigation_response_pending(&self, attempt: &FeedbackAttempt) -> bool {
+        !self.lost
+            && attempt.stopping
+                == Some(AttemptEnd::Retired(
+                    RetirementReason::SizingPermissionChanged,
+                ))
+            && attempt.commands.last().is_some_and(|edge| {
+                edge.outcome == Some(CommandOutcome::Handled) && edge.response.is_none()
+            })
+            && self.groups.iter().any(|state| {
+                state.observed.key == attempt.goal.inputs.group
+                    && state.observed.context == attempt.goal.inputs.context
+                    && same_members(&state.observed, &attempt.goal.inputs)
+                    && state.observed.target_extents.is_some()
+            })
     }
 
     fn quiet_at(&self, group: &GroupState) -> u64 {

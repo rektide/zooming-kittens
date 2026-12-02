@@ -15,6 +15,16 @@ fn invoke_env(
     width: Option<&str>,
     args: &[&str],
 ) -> Output {
+    invoke_config(config, environment_minimum, width, None, args)
+}
+
+fn invoke_config(
+    config: &str,
+    environment_minimum: Option<&str>,
+    width: Option<&str>,
+    focus_sizing: Option<&str>,
+    args: &[&str],
+) -> Output {
     let directory = tempfile::tempdir().unwrap();
     let config_directory = directory.path().join("kitty-focus-tracker");
     fs::create_dir(&config_directory).unwrap();
@@ -31,6 +41,9 @@ fn invoke_env(
     }
     if let Some(value) = width {
         command.env("ZK_LONGCAT__MINIMUM_WIDTH", value);
+    }
+    if let Some(value) = focus_sizing {
+        command.env("ZK_LONGCAT__FOCUS_SIZING", value);
     }
     command.args(["longcat", "--backend", "umbriel"]);
     if !args.contains(&"--socket") {
@@ -125,6 +138,32 @@ fn unsupported_umbriel_mutation_is_concrete_and_performs_no_focus_workaround() {
 
 #[test]
 fn ordinary_umbriel_uses_stock_without_probing_bespoke_extension() {
+    for (file, env, cli, expected) in [
+        ("", None, None, "sticky-columns"),
+        (
+            "[longcat]\nfocus_sizing = 'follow-focus'",
+            None,
+            None,
+            "follow-focus",
+        ),
+        (
+            "[longcat]\nfocus_sizing = 'follow-focus'",
+            Some("sticky-columns"),
+            None,
+            "sticky-columns",
+        ),
+        (
+            "",
+            Some("sticky-columns"),
+            Some("follow-focus"),
+            "follow-focus",
+        ),
+    ] {
+        check_stock_dry_run(file, env, cli, expected);
+    }
+}
+
+fn check_stock_dry_run(file: &str, env: Option<&str>, cli: Option<&str>, expected: &str) {
     use std::{
         io::{BufRead, BufReader, Read, Write},
         os::unix::net::UnixListener,
@@ -150,22 +189,28 @@ fn ordinary_umbriel_uses_stock_without_probing_bespoke_extension() {
         stream.read_to_end(&mut rest).unwrap();
         assert!(rest.is_empty(), "dry-run sent a native request");
     });
-    let output = invoke(
-        "",
-        None,
-        &[
-            "--dry-run",
-            "--limit",
-            "1",
-            "--socket",
-            path.to_str().unwrap(),
-        ],
-    );
+    let mut args = vec![
+        "--dry-run",
+        "--limit",
+        "1",
+        "--socket",
+        path.to_str().unwrap(),
+    ];
+    if let Some(cli) = cli {
+        args.extend(["--focus-sizing", cli]);
+    }
+    let output = invoke_config(file, None, None, env, &args);
     peer.join().unwrap();
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("longcat-feedback"));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let record = stdout
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|row| row["type"] == "longcat-feedback" && row["ready"] == true)
+        .unwrap();
+    assert_eq!(record["focus_sizing"], expected);
 }

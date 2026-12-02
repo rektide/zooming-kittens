@@ -4,9 +4,11 @@ title: Bringing Longcat back
 description: Window-sizing work, upstream research and separately tracked activity and entity integrations.
 resource: design/longcat/README.md
 status: active
-updated: { at: 2026-12-02, by: 'model:openai/gpt-6.2-sol' }
+updated: { at: 2026-12-03, by: 'model:openai/gpt-6.2-sol' }
 generated: { at: 2026-10-22, by: 'model:openai/gpt-6-astra#medium' }
 sources:
+  - resource: opencode://ses_dc637a79fffenejM95D47UYx8a
+    title: Implement default sticky columns in the current stock runner while keeping the workspace-switch contract for the redesign
   - resource: opencode://ses_deb909430ffe3W55mmiKsHkUOJ
     title: Confirm quiet-navigation defaults, focused-float scope, and workspace-switch behavior for the redesign
   - resource: quiet-navigation0.gpt62am.md
@@ -121,15 +123,16 @@ than a saved pixel cache. Stock Feedback already observes multiple columns while
 running one resize attempt at a time. Scope the focus cursor to the workspace so
 the same column ordinal on another workspace cannot inherit resize permission.
 Keep **zero new resize submissions** on column and workspace switches as a
-requirement for the redesign, not a reason to rush a patch to the current runner.
-The confirmed behavior above supersedes the draft's open alternatives.
-The initial behavior covers vertical columns; rotated-stack behavior and
-whether to restore on shutdown outside a float hold were not user decisions.
+requirement for the redesign. The current stock implementation uses a small
+write-permission gate in existing Feedback, without a cache or Episode refactor.
+It applies to both supported axes and leaves achieved sizes in place at shutdown
+in sticky mode; see the [runner contract](../../app/zk/src/runner/README.md#stock-feedback-composition).
 
-Start with ordinary Umbriel stock. The Episode follow-up
+Sticky columns ship first on ordinary Umbriel stock; the independently selectable
+focused-float guard remains a separate ticket. The Episode follow-up
 (`zk-longcat-quiet-nav-episode-support`) covers niri and the evidence limit on
 conditional Umbriel, which cannot infer floating placement from an active ID
-missing from its supported-column snapshot. No runtime change is recorded here.
+missing from its supported-column snapshot. Episode behavior remains unchanged.
 
 ## Research returns
 

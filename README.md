@@ -5,6 +5,8 @@ description: Compositor-driven window sizing and terminal font automation.
 resource: README.md
 status: maintained
 sources:
+  - resource: opencode://ses_dc637a79fffenejM95D47UYx8a
+    title: Implement default sticky-column sizing on stock Umbriel without restructuring Longcat
   - resource: "opencode://ses_de8d5392fffeAq1N9nBVfnWGtH"
     title: Distinguish the proposed combined Oracle service from today's generated units
   - resource: opencode://ses_df43b4a02ffeEpV2bC82q2fYyF
@@ -110,7 +112,12 @@ for discovery, bounded delivery, shutdown deadlines and limitations.
 Uses Taffy to allocate content space within reported compositor groups. The focused
 window gets an emphasized share; siblings retain neutral relative weights.
 Stock Umbriel supports both secondary axes, yields during movement and accepts
-quiet user resize guidance. Blur/shutdown solve current neutral preferences.
+quiet user resize guidance. By default it only resizes when focus moves between
+rows in the same reliably identified column. Startup, lateral focus moves,
+workspace switches (including return), and shutdown leave achieved sizes in
+place. `--focus-sizing follow-focus` restores the previous behavior, including
+neutral sizing on blur/shutdown. The equivalent settings are
+`ZK_LONGCAT__FOCUS_SIZING=follow-focus` and `[longcat] focus_sizing = "follow-focus"`.
 Niri and explicitly selected conditional Umbriel keep immutable-baseline Episode
 semantics; conflicting changes suspend those routes rather than learning.
 
@@ -138,10 +145,8 @@ the trailing quiet interval, separate from convergence. Height and width minima
 remain distinct, both defaulting to 60. Native constraints can end a bounded
 attempt as limited, rather than looping or teaching the failed target.
 
-The stock runner is implemented and script-tested; its full integrated native
-user-guidance acceptance remains open. Earlier conditional and stock geometry
-headless checks are separate evidence. No installed desktop/service change is
-claimed; see the [delivery record](design/longcat/implementation-d0.gpt61s.md).
+See the [stock native acceptance record](design/longcat/implementation-e0.gpt61s.md)
+for the earlier follow-focus and manual-guidance checks.
 
 See the [runner contract](app/zk/src/runner/README.md) for admission, retention
 limits, partial effects, loss handling and diagnostics. Use dry-run to inspect

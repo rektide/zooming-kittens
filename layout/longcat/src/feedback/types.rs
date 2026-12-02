@@ -233,6 +233,7 @@ pub enum LimitReason {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RetirementReason {
     FocusChanged,
+    SizingPermissionChanged,
     TopologyChanged,
     ContextChanged,
     Unavailable,
@@ -295,10 +296,20 @@ pub enum WaitReason {
     FocusUnknown,
     NoEligibleGroup,
     Stable,
+    NavigationHold,
     Limited,
     /// One-slot completion mailbox: persist/take this evidence before advancing.
     /// It is backpressure, not an ever-growing historical admission lock.
     Completion,
+}
+
+/// Permission to size, independent of actual desktop focus. Transition IDs are
+/// assigned by the observer and must remain unchanged across duplicate captures.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub enum SizingPermission {
+    FollowFocus,
+    Hold,
+    RowTransition { group: GroupKey, version: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

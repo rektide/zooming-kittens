@@ -134,6 +134,15 @@ fn render_service(
             longcat.minimum_width.map(|value| value.to_string()),
         ),
         (
+            "--focus-sizing",
+            longcat.focus_sizing.map(|value| {
+                clap::ValueEnum::to_possible_value(&value)
+                    .expect("every focus-sizing mode has a CLI spelling")
+                    .get_name()
+                    .to_owned()
+            }),
+        ),
+        (
             "--resize-debounce-ms",
             longcat.resize_debounce_ms.map(|value| value.to_string()),
         ),

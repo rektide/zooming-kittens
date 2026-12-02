@@ -21,6 +21,7 @@ fn cli_defaults_are_optional_overrides_and_weights_normalize() {
     assert!(!command.dry_run);
     assert_eq!(command.minimum_height, None);
     let configured = LongcatConfig {
+        focus_sizing: Default::default(),
         active_height_proportion: 3.0,
         other_height_proportion: 2.0,
         minimum_height: 91,

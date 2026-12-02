@@ -1,6 +1,6 @@
 //! Stock semantic bridge and geometry/policy composition. No sockets or tasks.
 use super::{bridge, native};
-use crate::config::LongcatConfig;
+use crate::config::{FocusSizing, LongcatConfig};
 use std::{collections::BTreeMap, io};
 use zk_desktop as d;
 use zk_longcat::{self as p, feedback::*};
@@ -167,11 +167,87 @@ struct Slot {
     hold: Option<Hold>,
 }
 
+/// Current reported column, not an identity to reuse across a workspace switch.
+#[derive(PartialEq, Eq)]
+struct Column {
+    key: p::GroupKey,
+    members: Vec<d::WindowKey>,
+    context: String,
+}
+
+#[derive(Default)]
+struct Navigation {
+    row: Option<(Column, d::WindowKey)>,
+    transition: Option<u64>,
+}
+
+impl Navigation {
+    fn observe(
+        &mut self,
+        c: &d::DesktopCapture,
+        slots: &BTreeMap<d::GroupKey, Slot>,
+    ) -> SizingPermission {
+        let next = c.active_window.as_ref().and_then(|id| {
+            let w = c.windows.get(id)?;
+            let ws = w.workspace.as_ref()?;
+            let group = w.group.as_ref()?;
+            let view = c.groups.get(group)?;
+            let slot = slots.get(group)?;
+            // Owned position updates can temporarily overlap not-yet-committed
+            // client sizes. Keep an existing cursor in that case, but never
+            // grant a new transition from an ambiguous axis.
+            let stable_axis = view.edge_eligibility == d::EdgeEligibility::Eligible
+                || (view.edge_eligibility == d::EdgeEligibility::AmbiguousAxis
+                    && matches!(slot.observed.motion, Motion::Owned(_))
+                    && self.row.as_ref().is_some_and(|(_, from)| from == id));
+            // The window and workspace families can arrive in either order.
+            // A mismatched pair must not turn a workspace switch into a row move.
+            (ws == &group.workspace
+                && c.workspaces
+                    .get(ws)
+                    .is_some_and(|ws| ws.focused && ws.active)
+                && w.placement == d::Placement::Tiled
+                && view.membership == d::Evidence::Reported
+                && stable_axis
+                && slot.members.contains(id))
+            .then(|| {
+                (
+                    Column {
+                        key: slot.observed.key.clone(),
+                        members: slot.members.clone(),
+                        context: slot.observed.context.clone(),
+                    },
+                    id.clone(),
+                )
+            })
+        });
+        self.transition = match (&self.row, &next) {
+            (Some((previous, from)), Some((column, to))) if previous == column => {
+                if from == to {
+                    self.transition
+                } else {
+                    Some(c.version.0)
+                }
+            }
+            _ => None,
+        };
+        self.row = next;
+        match (&self.row, self.transition) {
+            (Some((column, _)), Some(version)) => SizingPermission::RowTransition {
+                group: column.key.clone(),
+                version,
+            },
+            _ => SizingPermission::Hold,
+        }
+    }
+}
+
 pub(super) struct Control {
     pub feedback: Feedback,
     slots: BTreeMap<d::GroupKey, Slot>,
     config: LongcatConfig,
     lost_scope: Option<d::Scope>,
+    navigation: Navigation,
     pub stopping: bool,
     pub assessment: Vec<String>,
     assessment_dropped: u64,
@@ -198,6 +274,7 @@ impl Control {
             slots: BTreeMap::new(),
             config: config.clone(),
             lost_scope: None,
+            navigation: Navigation::default(),
             stopping: false,
             assessment: Vec::new(),
             assessment_dropped: 0,
@@ -209,6 +286,7 @@ impl Control {
             self.feedback.lose(reason, now).map_err(io::Error::other)?;
             self.lost_scope = Some(scope.clone());
             self.slots.clear();
+            self.navigation = Navigation::default();
             self.note(format!(
                 "source authority lost: {reason}; fresh epoch required"
             ));
@@ -506,8 +584,13 @@ impl Control {
                 context: member_context(c, w),
             })
             .collect();
+        let sizing = match (self.config.focus_sizing, self.stopping) {
+            (FocusSizing::FollowFocus, _) => SizingPermission::FollowFocus,
+            (FocusSizing::StickyColumns, true) => SizingPermission::Hold,
+            (FocusSizing::StickyColumns, false) => self.navigation.observe(c, &self.slots),
+        };
         self.feedback
-            .observe(
+            .observe_with_sizing(
                 FeedbackInput {
                     source: source(&c.scope),
                     version: c.version.0,
@@ -515,6 +598,7 @@ impl Control {
                     groups,
                     focus: current_focus,
                 },
+                sizing,
                 now,
             )
             .map_err(io::Error::other)?;
@@ -728,6 +812,7 @@ impl Control {
         preview: bool,
     ) -> serde_json::Value {
         serde_json::json!({"type":"longcat-feedback", "preview":preview,
+            "focus_sizing":self.config.focus_sizing,
             "source":format!("{:?}",c.scope), "version":c.version.0, "ready":self.usable(c),
             "health":format!("windows={:?}, workspaces={:?}, outputs={:?}",c.windows_status,c.workspaces_status,c.outputs_status),
             "capability":"stock qualified internal edges; inferred geometry; no atomic/exact restore",

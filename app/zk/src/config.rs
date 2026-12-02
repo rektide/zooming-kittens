@@ -83,10 +83,22 @@ fn default_reap_interval() -> u64 {
     300 // 5 minutes
 }
 
-/// Longcat configuration for managing window heights in columns
+/// Focus-triggered sizing policy for stock Umbriel.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum FocusSizing {
+    #[default]
+    StickyColumns,
+    FollowFocus,
+}
+
+/// Longcat configuration for managing window sizes in columns.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LongcatConfig {
+    /// Focus-triggered sizing policy for stock Umbriel.
+    pub focus_sizing: FocusSizing,
+
     /// Height proportion for active window (default: 0.5)
     #[serde(default = "default_active_height_proportion")]
     pub active_height_proportion: f64,
@@ -110,6 +122,7 @@ pub struct LongcatConfig {
 impl Default for LongcatConfig {
     fn default() -> Self {
         Self {
+            focus_sizing: FocusSizing::default(),
             active_height_proportion: default_active_height_proportion(),
             other_height_proportion: default_other_height_proportion(),
             minimum_height: default_minimum_height(),

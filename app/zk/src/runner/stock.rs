@@ -215,7 +215,7 @@ pub(super) async fn drive(
                     if closed && pending.is_none() { break; }
                     if control.stopping && pending.is_none() && refresh.is_none()
                         && control.feedback.current().is_none()
-                        && matches!(decision, FeedbackDecision::Wait { reason: WaitReason::Stable | WaitReason::Limited | WaitReason::NoEligibleGroup | WaitReason::FocusUnknown, .. }
+                        && matches!(decision, FeedbackDecision::Wait { reason: WaitReason::Stable | WaitReason::Limited | WaitReason::NoEligibleGroup | WaitReason::FocusUnknown | WaitReason::NavigationHold, .. }
                             | FeedbackDecision::Infeasible { .. }) { break; }
                     if !command.dry_run && control.usable(&processed) && pending.is_none()
                         && control.feedback.completed().is_none() {

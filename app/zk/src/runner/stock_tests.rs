@@ -470,9 +470,189 @@ async fn queued_loss_then_healthy_same_epoch_never_restores_authority() {
 }
 fn config() -> LongcatConfig {
     LongcatConfig {
+        // Existing convergence fixtures exercise the legacy follow-focus path.
+        focus_sizing: crate::config::FocusSizing::FollowFocus,
         resize_debounce_ms: 10,
         ..LongcatConfig::default()
     }
+}
+
+#[tokio::test]
+async fn sticky_columns_preserve_achieved_sizes_in_other_columns_and_workspaces() {
+    let mut c = capture(1, false, &[450., 450.]);
+    let a = c.groups.keys().next().unwrap().clone();
+    let mut b = a.clone();
+    b.workspace.native = NativeId::Text("ws-b".into());
+    let mut lateral = a.clone();
+    lateral.position = NativeId::Number(1);
+    let mut w = c.workspaces[&a.workspace].clone();
+    w.key = b.workspace.clone();
+    w.active = false;
+    w.focused = false;
+    c.workspaces.insert(w.key.clone(), w);
+    for (key, heights, x, prefix) in [
+        (&b, [525., 375.], 20., "b"),
+        (&lateral, [360., 540.], 880., "l"),
+    ] {
+        let mut group = c.groups[&a].clone();
+        group.key = key.clone();
+        let mut y = 50.;
+        for (i, id) in group.members.iter_mut().enumerate() {
+            let mut w = c.windows[id].clone();
+            w.key.native = NativeId::Text(format!("{prefix}{i}"));
+            w.workspace = Some(key.workspace.clone());
+            w.group = Some(key.clone());
+            w.active = false;
+            w.geometry.target_position = Some(Point { x, y });
+            w.geometry.content_size.as_mut().unwrap().height = heights[i];
+            y += heights[i] + 20.;
+            id.clone_from(&w.key);
+            c.windows.insert(w.key.clone(), w);
+        }
+        c.groups.insert(key.clone(), group);
+    }
+    let mut float = c.windows[&c.groups[&a].members[0]].clone();
+    float.key.native = NativeId::Text("float".into());
+    float.placement = Placement::Floating;
+    float.active = false;
+    float.group = None;
+    c.windows.insert(float.key.clone(), float.clone());
+    let sticky = LongcatConfig {
+        resize_debounce_ms: 10,
+        ..Default::default()
+    };
+    let (result, rows, _, _) = scripted(c, sticky, &[], 0, |peer, mut calls, stop, _| async move {
+        let focus = |key: &GroupKey, row: usize| {
+            peer.edit(Continuity::Continuous, |c| {
+                c.active_window = Some(c.groups[key].members[row].clone());
+            })
+        };
+        let workspace = |key: &GroupKey| {
+            peer.edit(Continuity::Continuous, |c| {
+                for ws in c.workspaces.values_mut() {
+                    ws.focused = ws.key == key.workspace;
+                    ws.active = ws.focused;
+                }
+            })
+        };
+        let sizes = |key: &GroupKey| {
+            let c = peer.current.lock().unwrap();
+            c.groups[key]
+                .members
+                .iter()
+                .map(|id| c.windows[id].geometry.content_size.unwrap().height)
+                .collect::<Vec<_>>()
+        };
+        quiet(&mut calls, 25).await; // Startup only arms A0, despite background floater.
+        focus(&lateral, 1); // Direct/window-click equivalent.
+        quiet(&mut calls, 25).await;
+        workspace(&b);
+        focus(&b, 0);
+        quiet(&mut calls, 25).await;
+        focus(&a, 0); // Families may arrive in opposite orders.
+        workspace(&a);
+        quiet(&mut calls, 25).await;
+        assert_eq!(sizes(&a), [450., 450.]);
+        assert_eq!(sizes(&b), [525., 375.]);
+        focus(&a, 1);
+        let first = call(&mut calls).await;
+        assert!(matches!(&first.request, Request::Edge(edge) if edge.request.group == a));
+        workspace(&b);
+        focus(&b, 0);
+        quiet(&mut calls, 20).await;
+        peer.apply(&first.request, true); // Already submitted; commit while B is focused.
+        let partial = sizes(&a);
+        first.reply.send(Transmission::Handled).unwrap();
+        workspace(&a);
+        focus(&a, 1);
+        quiet(&mut calls, 25).await;
+        assert_ne!(partial, [450., 450.]);
+        assert_eq!(sizes(&a), partial);
+        peer.edit(Continuity::Continuous, |c| {
+            c.active_window = Some(float.key)
+        });
+        focus(&a, 0);
+        quiet(&mut calls, 25).await;
+        focus(&a, 1);
+        let next = call(&mut calls).await; // Reuses the measured gain from the late response.
+        assert!(matches!(&next.request, Request::Edge(edge) if edge.request.group == a));
+        handled(&peer, next, true);
+        quiet(&mut calls, 25).await;
+        assert_eq!(sizes(&a), [270., 630.]);
+        assert_eq!(sizes(&b), [525., 375.]);
+        assert_eq!(sizes(&lateral), [360., 540.]);
+        peer.vector(&[315., 585.]);
+        quiet(&mut calls, 25).await;
+        assert_eq!(sizes(&a), [315., 585.]);
+        stop.send(()).unwrap();
+        assert!(
+            calls.recv().await.is_none(),
+            "sticky shutdown must not restore"
+        );
+    })
+    .await;
+    result.unwrap();
+    let attempts = completed(&rows);
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0]["commands"][0]["outcome"], "Handled");
+    assert_eq!(attempts[0]["commands"][0]["response"]["kind"], "Progress");
+    assert_eq!(attempts[1]["result"]["end"], "Settled");
+    let last = rows.last().unwrap();
+    assert_eq!(last["counters"]["submissions"], 2);
+    assert_eq!(last["counters"]["guidance"], 1);
+}
+
+#[tokio::test]
+async fn sticky_columns_discard_unspent_permission_on_topology_and_epoch_changes() {
+    let sticky = LongcatConfig {
+        resize_debounce_ms: 40,
+        ..Default::default()
+    };
+    let (result, rows, _, _) = scripted(
+        capture(1, false, &[450., 450.]),
+        sticky,
+        &[],
+        0,
+        |peer, mut calls, stop, _| async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            peer.focus(Some(1)); // Permit a goal, but before the first quiet deadline.
+            peer.edit(Continuity::Continuous, |c| {
+                c.groups.values_mut().next().unwrap().membership = Evidence::Inferred;
+            });
+            peer.edit(Continuity::Continuous, |c| {
+                c.groups.values_mut().next().unwrap().membership = Evidence::Reported;
+            });
+            quiet(&mut calls, 60).await;
+            peer.primary(30., 795.); // Defer a second qualifying move for geometry quietness.
+            peer.focus(Some(0));
+            peer.edit(Continuity::Discontinuous(LossReason::EpochChanged), |c| {
+                *c = capture(2, false, &[400., 500.]);
+            });
+            quiet(&mut calls, 60).await;
+            peer.focus(Some(1)); // The fresh epoch can arm a new, unrelated transition.
+            handled(&peer, call(&mut calls).await, true);
+            handled(&peer, call(&mut calls).await, true);
+            quiet(&mut calls, 65).await;
+            let c = peer.current.lock().unwrap();
+            let sizes: Vec<_> = c
+                .groups
+                .values()
+                .next()
+                .unwrap()
+                .members
+                .iter()
+                .map(|id| c.windows[id].geometry.content_size.unwrap().height)
+                .collect();
+            assert_eq!(sizes, [270., 630.]);
+            stop.send(()).unwrap();
+        },
+    )
+    .await;
+    result.unwrap();
+    let attempts = completed(&rows);
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0]["goal"]["inputs"]["group"]["source"]["epoch"], 2);
+    assert_eq!(rows.last().unwrap()["counters"]["submissions"], 2);
 }
 fn completed(rows: &[Value]) -> Vec<&Value> {
     rows.iter()
@@ -490,6 +670,17 @@ fn stock_is_explicit_default_and_axis_minima_are_independent() {
     );
     let config = cmd.compose(LongcatConfig::default()).unwrap();
     assert_eq!((config.minimum_height, config.minimum_width), (60, 83));
+    assert_eq!(
+        config.focus_sizing,
+        crate::config::FocusSizing::StickyColumns
+    );
+    assert_eq!(
+        command(&["--focus-sizing", "follow-focus"])
+            .compose(config.clone())
+            .unwrap()
+            .focus_sizing,
+        crate::config::FocusSizing::FollowFocus
+    );
     assert!(command(&["--minimum-width", "0"]).compose(config).is_err());
     assert_eq!(
         command(&["--umbriel-control", "conditional"]).umbriel_control,
