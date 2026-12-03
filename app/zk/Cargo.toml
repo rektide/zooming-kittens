@@ -21,7 +21,9 @@ tokio-stream = { version = "0.1", optional = true }
 zk-desktop = { path = "../../desktop/model", optional = true }
 zk-niri = { path = "../../desktop/niri", optional = true }
 zk-umbriel = { path = "../../desktop/umbriel", optional = true }
-winstate = { path = "../../../winstate/interface/api", default-features = false, features = ["umbriel-watch"], optional = true }
+winstate-model = { path = "../../../winstate/model", optional = true }
+winstate-query = { path = "../../../winstate/interface/query", optional = true }
+winstate-umbriel = { path = "../../../winstate/backend/umbriel", default-features = false, features = ["reactive"], optional = true }
 winstate-ipc = { path = "../../../winstate/transport/ipc", optional = true }
 handle-off-unix-rights = { path = "../../../handle-off/handles/unix-rights", optional = true }
 rustix = { version = "1", features = ["net", "process"], optional = true }
@@ -34,7 +36,7 @@ zk-export = { path = "../../inspection/export", optional = true }
 [features]
 default = ["niri", "umbriel", "kitty"]
 niri = ["dep:zk-niri", "dep:niri-ipc", "dep:zk-export", "dep:zk-desktop", "dep:zk-longcat", "dep:kubeless-work-schedule", "dep:futures", "dep:serde_json", "dep:tokio-stream"]
-umbriel = ["dep:zk-umbriel", "dep:zk-desktop", "dep:zk-longcat", "dep:kubeless-work-schedule", "dep:futures", "dep:serde_json", "serde_json/raw_value", "dep:tokio-stream", "dep:winstate", "dep:winstate-ipc", "dep:handle-off-unix-rights", "dep:rustix", "tokio/net", "tokio/io-util"]
+umbriel = ["dep:zk-umbriel", "dep:zk-desktop", "dep:zk-longcat", "dep:kubeless-work-schedule", "dep:futures", "dep:serde_json", "serde_json/raw_value", "dep:tokio-stream", "dep:winstate-model", "dep:winstate-query", "dep:winstate-umbriel", "dep:winstate-ipc", "dep:handle-off-unix-rights", "dep:rustix", "tokio/net", "tokio/io-util"]
 kitty = ["dep:zk-kitty", "dep:zk-zoomer", "dep:kitty-rc"]
 export-facet = ["niri", "zk-export/export-facet"]
 

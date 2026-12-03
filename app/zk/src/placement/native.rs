@@ -4,7 +4,7 @@
 use std::io;
 
 use serde_json::json;
-use winstate::umbriel::{NativeWindow, NativeWorkspace};
+use winstate_umbriel::{NativeWindow, NativeWorkspace};
 
 use crate::umbriel_ipc::Native;
 

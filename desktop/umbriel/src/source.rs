@@ -1,7 +1,11 @@
 use crate::Reducer;
+use std::sync::Arc;
 use tokio::{sync::oneshot, task::JoinHandle, time::Instant};
 use umbriel_client::{Endpoint, SubscriptionOptions};
-use umbriel_protocol::envelope::Family;
+use winstate_umbriel::{
+    model::{ModelError, Selection},
+    reactive::{ReactiveDriverError, StepOutcome, UmbrielReactiveDriver, UmbrielReactiveOptions},
+};
 use zk_desktop::*;
 
 #[derive(Debug, Clone)]
@@ -124,52 +128,6 @@ pub async fn subscribe(
     source: SourceId,
     options: Options,
 ) -> Result<(Source, Observer), umbriel_client::Error> {
-    subscribe_inner(endpoint, source, options, false).await
-}
-
-pub async fn subscribe_layout(
-    endpoint: Endpoint,
-    source: SourceId,
-    options: Options,
-) -> Result<(Source, Observer), umbriel_client::Error> {
-    subscribe_inner(endpoint, source, options, true).await
-}
-
-enum Reduction {
-    Legacy(Reducer),
-    Layout(crate::layout::Reducer),
-}
-impl Reduction {
-    fn capture(&self) -> std::sync::Arc<DesktopCapture> {
-        match self {
-            Self::Legacy(r) => r.capture(),
-            Self::Layout(r) => r.capture(),
-        }
-    }
-    fn loss(&mut self, reason: LossReason) -> DesktopUpdate {
-        match self {
-            Self::Legacy(r) => r.loss(reason),
-            Self::Layout(r) => r.loss(reason),
-        }
-    }
-    fn apply(
-        &mut self,
-        now: std::time::Duration,
-        observation: umbriel_client::Observation,
-    ) -> Result<Option<DesktopUpdate>, crate::ReduceError> {
-        match self {
-            Self::Legacy(r) => r.apply(now, observation),
-            Self::Layout(r) => r.apply(now, observation),
-        }
-    }
-}
-
-async fn subscribe_inner(
-    endpoint: Endpoint,
-    source: SourceId,
-    options: Options,
-    layout: bool,
-) -> Result<(Source, Observer), umbriel_client::Error> {
     if source.backend != Backend::Umbriel
         || options.observer_capacity == 0
         || options
@@ -183,28 +141,17 @@ async fn subscribe_inner(
     }
     let edge_options = options.native.io.clone();
     let (native, mut observations) = endpoint
-        .subscribe(
-            if layout {
-                &[Family::LayoutState]
-            } else {
-                crate::reducer::STOCK_FAMILIES
-            },
-            options.native,
-        )
+        .subscribe(crate::reducer::STOCK_FAMILIES, options.native)
         .await?;
-    let mut reducer = if layout {
-        Reduction::Layout(crate::layout::Reducer::new(source))
-    } else {
-        Reduction::Legacy(Reducer::new(source))
-    };
+    let mut reducer = Reducer::new(source);
     let (publisher, observer) = Publisher::new(reducer.capture(), options.observer_capacity);
-    let edge = (!layout).then(|| crate::edge::Factory {
+    let edge = Some(crate::edge::Factory {
         endpoint,
         current: publisher.watch(),
         options: edge_options,
         serial: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
     });
-    let refresh = (!layout).then(|| WindowsRefresh {
+    let refresh = Some(WindowsRefresh {
         native: native.clone(),
         current: publisher.watch(),
         serial: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
@@ -240,6 +187,144 @@ async fn subscribe_inner(
             task: Some(task),
             edge,
             refresh,
+        },
+        observer,
+    ))
+}
+
+/// Conditional Umbriel `layout-state` subscription backed directly by
+/// Winstate's [`UmbrielReactiveDriver`] (`Selection::layout_state_only()`).
+pub async fn subscribe_layout(
+    endpoint: Endpoint,
+    source: SourceId,
+    options: Options,
+) -> Result<(Source, Observer), umbriel_client::Error> {
+    if source.backend != Backend::Umbriel
+        || options.observer_capacity == 0
+        || options
+            .observer_capacity
+            .checked_next_power_of_two()
+            .is_none()
+    {
+        return Err(umbriel_client::Error::InvalidOptions(
+            "invalid desktop source/capacity",
+        ));
+    }
+    let mut driver = UmbrielReactiveDriver::connect(
+        endpoint,
+        UmbrielReactiveOptions {
+            selection: Selection::layout_state_only(),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(|err| match err {
+        ReactiveDriverError::LayoutStateUnsupported(msg) => umbriel_client::Error::Remote(msg),
+        ReactiveDriverError::Client(err) => err,
+        ReactiveDriverError::Model(ModelError::Client(err)) => err,
+        ReactiveDriverError::Model(ModelError::Io(err)) => umbriel_client::Error::Connect(err),
+        other => umbriel_client::Error::Remote(other.to_string()),
+    })?;
+
+    let mut initial = DesktopCapture::empty(
+        Scope {
+            source: source.clone(),
+            epoch: Epoch(0),
+        },
+        Capabilities::READ_ONLY,
+    );
+    initial.control_status = Some(FamilyStatus::default());
+    let mut current = Arc::new(initial);
+    let (publisher, observer) = Publisher::new(current.clone(), options.observer_capacity);
+    let (stop, mut stopped) = oneshot::channel();
+
+    let task = tokio::spawn(async move {
+        let mut seen_first = false;
+        let reason = loop {
+            let step = tokio::select! {
+                biased;
+                _ = &mut stopped => break LossReason::Shutdown,
+                step = driver.step() => step,
+            };
+            match step {
+                Ok(StepOutcome::Ignored) => {}
+                Ok(StepOutcome::Observed {
+                    delta,
+                    native_position,
+                }) => {
+                    let epoch = Epoch(delta.epoch.0.saturating_add(1));
+                    let continuity = if !seen_first {
+                        seen_first = true;
+                        Continuity::Initial
+                    } else if current.scope.epoch != epoch {
+                        Continuity::Discontinuous(LossReason::EpochChanged)
+                    } else {
+                        Continuity::Continuous
+                    };
+                    let mut after = DesktopCapture::empty(
+                        Scope {
+                            source: source.clone(),
+                            epoch,
+                        },
+                        Capabilities {
+                            reported_groups: true,
+                            height_by_id: false,
+                            relative_edge_by_id: false,
+                            atomic_multiwindow: true,
+                            native_revision_precondition: false,
+                            exact_restore: true,
+                        },
+                    );
+                    after.version.0 = current.version.0 + 1;
+                    after.connected = true;
+                    after.control_status = Some(FamilyStatus {
+                        stamp: Some(FamilyStamp {
+                            epoch,
+                            position: native_position.unwrap_or(delta.seq.0),
+                        }),
+                        health: Health::Current,
+                    });
+                    let cut = driver.cut();
+                    if let Err(err) =
+                        crate::layout::project_from_cut(&mut after, &cut, driver.source_id())
+                    {
+                        break LossReason::Protocol(err);
+                    }
+                    let after = Arc::new(after);
+                    let update = DesktopUpdate::new(current.clone(), after.clone(), continuity);
+                    current = after;
+                    publisher.publish(update);
+                }
+                Ok(StepOutcome::FamilyRejected { .. }) => break LossReason::InvalidSnapshot,
+                Ok(StepOutcome::Gap(_)) => break LossReason::Disconnected,
+                Ok(StepOutcome::ReplacedSource(_)) | Ok(StepOutcome::ReconnectedSameInstance { .. }) => {
+                    break LossReason::EpochChanged;
+                }
+                Err(err) => break LossReason::Protocol(err.to_string()),
+            }
+        };
+        let mut after = (*current).clone();
+        after.connected = false;
+        after
+            .control_status
+            .as_mut()
+            .expect("control family")
+            .stale(reason.clone());
+        after.version.0 += 1;
+        let after = Arc::new(after);
+        publisher.publish(DesktopUpdate::new(
+            current,
+            after,
+            Continuity::Discontinuous(reason),
+        ));
+        let _ = driver.close().await;
+    });
+    Ok((
+        Source {
+            stop: Some(stop),
+            task: Some(task),
+            edge: None,
+            refresh: None,
         },
         observer,
     ))

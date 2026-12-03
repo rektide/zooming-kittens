@@ -1,11 +1,13 @@
-//! One question over one borrowed WinState desktop. No sockets or actions.
+//! One question over one borrowed WinState [`DesktopView`]. No sockets or actions.
 use std::io;
 
 use serde::{Deserialize, Serialize};
-use winstate::{
-    inventory::{Location, prelude::*},
-    umbriel::{Desktop, DesktopWindowId, NativeWindow, WindowRow},
+use winstate_model::WindowId;
+use winstate_query::{
+    DesktopView,
+    zk::{AnchorSelector, Direction as QueryDirection, PlaceRefusal, PlacementQuestion, RefusalKind, place},
 };
+use winstate_umbriel::NativeWindow;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -41,18 +43,6 @@ pub(super) struct At<P> {
 }
 
 impl<P> At<P> {
-    fn new(w: &WindowRow, slot: P, first_seen: Option<u64>) -> io::Result<Self> {
-        let ws = w
-            .workspace_id()
-            .ok_or_else(|| io::Error::other("window is outside a workspace"))?;
-        Ok(Self {
-            id: w.id().to_string(),
-            workspace: ws.to_string(),
-            first_seen,
-            slot,
-        })
-    }
-
     pub fn same_window(&self, other: &Self) -> bool {
         self.id == other.id && self.first_seen == other.first_seen
     }
@@ -69,6 +59,8 @@ pub(super) struct Placement {
     pub columns: Vec<Vec<String>>,
 }
 
+/// Stock pre-action operand predicate used by `native.rs` when re-confirming
+/// one-shot `windows` / `focused-window` replies immediately before a write.
 pub(super) fn ordinary(w: &NativeWindow) -> bool {
     w.scratchpad.is_empty()
         && w.tabbed == Some(false)
@@ -83,120 +75,92 @@ pub(super) fn ordinary(w: &NativeWindow) -> bool {
                 .is_some_and(|parent| parent.as_str().is_empty()))
 }
 
-pub(super) fn lookup(
-    desktop: &Desktop,
-    selector: &Anchor,
-    first_seen: impl Fn(&DesktopWindowId) -> Option<u64>,
-) -> io::Result<Placement> {
-    let source = desktop
-        .active()
-        .ok_or_else(|| io::Error::other("no active window"))?;
-    let anchor = match selector {
-        Anchor::Id(id) => desktop
-            .window(&DesktopWindowId::new(id.as_str()))
-            .ok_or_else(|| io::Error::other("anchor ID not found"))?,
-        Anchor::Title { title, app_id } => {
-            let mut matches = desktop.windows().filter(|w| {
-                w.title() == Some(title)
-                    && app_id.as_deref().is_none_or(|app| w.app_id() == Some(app))
-            });
-            let first = matches
-                .next()
-                .ok_or_else(|| io::Error::other("no window matches the anchor title"))?;
-            if matches.next().is_some() {
-                return Err(io::Error::other(
-                    "ambiguous anchor title; qualify with --app-id or use a window ID",
-                ));
-            }
-            first
+fn map_refusal(refusal: PlaceRefusal) -> io::Error {
+    match refusal.kind {
+        RefusalKind::MissingSource(_)
+        | RefusalKind::FamilyUnavailable { .. }
+        | RefusalKind::IncompletePopulation { .. }
+        | RefusalKind::TooOld { .. } => {
+            let detail = refusal
+                .witness
+                .as_ref()
+                .map_or_else(|| format!("{:?}", refusal.kind), |w| w.detail.clone());
+            io::Error::other(format!("layout unavailable: {detail}"))
         }
-    };
-    if source.id() == anchor.id() {
-        return Err(io::Error::other("the anchor is the active window"));
+        RefusalKind::NoActiveWindow => io::Error::other("no active window"),
+        RefusalKind::AnchorNotFound => io::Error::other("anchor not found"),
+        RefusalKind::AmbiguousAnchorTitle { .. } => io::Error::other(
+            "ambiguous anchor title; qualify with --app-id or use a window ID",
+        ),
+        RefusalKind::AnchorIsActiveWindow => io::Error::other("the anchor is the active window"),
+        RefusalKind::OutsideWorkspace => io::Error::other("window is outside a workspace"),
+        RefusalKind::WorkspaceMissing(_) => io::Error::other("workspace missing from layout"),
+        RefusalKind::AnchorFloating => {
+            io::Error::other("anchor is floating; choose a tiled window")
+        }
+        RefusalKind::NotScrolling { .. } => io::Error::other("workspace is not scrolling"),
+        RefusalKind::SparseStrip => io::Error::other("cannot move through a sparse strip"),
+        RefusalKind::ColumnsNotLeftToRight { .. } => {
+            io::Error::other("anchor columns are not observably left-to-right")
+        }
+        RefusalKind::RowsNotTopToBottom { .. } => {
+            io::Error::other("anchor rows are not observably top-to-bottom")
+        }
+        RefusalKind::NonOrdinary(_) | RefusalKind::MissingSlot | RefusalKind::ContradictedFloatingWithSlot(_) => {
+            let detail = refusal
+                .witness
+                .as_ref()
+                .map_or_else(|| format!("{:?}", refusal.kind), |w| w.detail.clone());
+            io::Error::other(format!("window has unsupported placement or presentation: {detail}"))
+        }
+        other => io::Error::other(format!("placement unavailable: {other:?}")),
     }
+}
 
-    let locate = |w: &WindowRow| -> io::Result<Option<Slot>> {
-        let p = desktop
-            .placement(w.id())
-            .expect("row belongs to this census");
-        match (ordinary(w.native()), w.is_floating(), p.location) {
-            (true, false, Location::Slot(pos)) => Ok(Some(Slot {
+pub(super) fn lookup(view: DesktopView<'_>, selector: &Anchor) -> io::Result<Placement> {
+    let anchor = match selector {
+        Anchor::Id(id) => AnchorSelector::Id(WindowId::from(id.as_str())),
+        Anchor::Title { title, app_id } => AnchorSelector::Title {
+            title: title.clone(),
+            app_id: app_id.clone(),
+        },
+    };
+    let question = PlacementQuestion::new(anchor, QueryDirection::Below);
+    let preview = place(view, &question).map_err(|err| map_refusal(*err))?;
+    let output = preview
+        .output
+        .ok_or_else(|| io::Error::other("anchor workspace has no reported output"))?
+        .as_str()
+        .to_owned();
+    let workspace_index = preview
+        .workspace_index
+        .ok_or_else(|| io::Error::other("anchor workspace has no reported index"))?;
+    Ok(Placement {
+        source: At {
+            id: preview.source.id.as_str().to_owned(),
+            first_seen: preview.source.first_seen.map(|seq| seq.0),
+            workspace: preview.source.workspace.as_str().to_owned(),
+            slot: preview.source.slot.map(|pos| Slot {
                 column: pos.column,
                 row: pos.row,
-            })),
-            (true, true, Location::Floating) => Ok(None),
-            _ => Err(io::Error::other(format!(
-                "window {} has unsupported placement or presentation",
-                w.id()
-            ))),
-        }
-    };
-    let source = At::new(source, locate(source)?, first_seen(source.id()))?;
-    let anchor = At::new(
-        anchor,
-        locate(anchor)?
-            .ok_or_else(|| io::Error::other("anchor is floating; choose a tiled window"))?,
-        first_seen(anchor.id()),
-    )?;
-    let scope = |id: &str| {
-        desktop
-            .workspace_layout(&id.into())
-            .map_err(io::Error::other)?
-            .ok_or_else(|| io::Error::other("workspace missing from layout"))
-    };
-    if source.workspace != anchor.workspace {
-        let from = scope(&source.workspace)?;
-        if from.scrolling().map_err(io::Error::other)?.is_none() {
-            return Err(io::Error::other("source workspace is not scrolling"));
-        }
-    }
-    let dest = scope(&anchor.workspace)?;
-    let strip = dest
-        .scrolling()
-        .map_err(io::Error::other)?
-        .ok_or_else(|| io::Error::other("anchor workspace is not scrolling"))?;
-    let mut columns = Vec::new();
-    let mut previous_x = None;
-    for col in strip.columns() {
-        if col.index() != columns.len() {
-            return Err(io::Error::other("cannot move through a sparse strip"));
-        }
-        let mut rows = Vec::new();
-        let mut previous_y = None;
-        for tile in col.tiles() {
-            let w = tile.window().native();
-            if tile.index() != rows.len() || w.floating || !ordinary(w) {
-                return Err(io::Error::other(
-                    "anchor strip contains a sparse row, tab group or unsupported tile",
-                ));
-            }
-            // Stock doesn't expose the strip axis. Require positive horizontal
-            // column order and vertical row order before interpreting 'below'.
-            if rows.is_empty() {
-                if previous_x.is_some_and(|x| w.x <= x) {
-                    return Err(io::Error::other(
-                        "anchor columns are not observably left-to-right",
-                    ));
-                }
-                previous_x = Some(w.x);
-            }
-            if previous_y.is_some_and(|y| w.y <= y) {
-                return Err(io::Error::other(
-                    "anchor rows are not observably top-to-bottom",
-                ));
-            }
-            previous_y = Some(w.y);
-            rows.push(w.id.to_string());
-        }
-        columns.push(rows);
-    }
-    let ws = dest.workspace();
-    Ok(Placement {
-        source,
-        anchor,
-        columns,
-        output: ws.native().output.clone(),
-        workspace_index: ws.display_index(),
+            }),
+        },
+        anchor: At {
+            id: preview.anchor.id.as_str().to_owned(),
+            first_seen: preview.anchor.first_seen.map(|seq| seq.0),
+            workspace: preview.anchor.workspace.as_str().to_owned(),
+            slot: Slot {
+                column: preview.anchor.slot.column,
+                row: preview.anchor.slot.row,
+            },
+        },
+        output,
+        workspace_index,
+        columns: preview
+            .columns
+            .into_iter()
+            .map(|col| col.into_iter().map(|id| id.as_str().to_owned()).collect())
+            .collect(),
     })
 }
 

@@ -1,6 +1,6 @@
-//! Workspace moves planned from the workspace family alone.
+//! Workspace moves planned from the workspace family alone, powered by
+//! `winstate-umbriel` one-shot reads and `winstate-query::zk`.
 use std::{
-    collections::BTreeSet,
     io,
     num::{NonZeroIsize, NonZeroUsize},
     path::PathBuf,
@@ -9,11 +9,10 @@ use std::{
 
 use clap::{ArgGroup, Args, Subcommand};
 use serde::Serialize;
-use serde_json::{Value, json, value::RawValue};
-use winstate::{
-    inventory::prelude::{Catalog, WorkspaceFacts},
-    umbriel::wire_workspaces,
-};
+use serde_json::{Value, json};
+use winstate_model::WorkspaceId;
+use winstate_query::zk::{RowPlan, RowSelector, RowsError, RowsSnapshot, ZkRow, rows_plan, rows_snapshot};
+use winstate_umbriel::model::read_workspaces_core;
 
 use crate::umbriel_ipc::Native;
 
@@ -81,194 +80,126 @@ impl FromStr for Selector {
     }
 }
 
+impl Selector {
+    fn to_query(&self) -> RowSelector {
+        match self {
+            Self::Ordinal(n) => RowSelector::Ordinal(n.get()),
+            Self::UmbrielSuffix(s) => RowSelector::UmbrielSuffix(s.clone()),
+            Self::UmbrielId(id) => RowSelector::WorkspaceId(WorkspaceId::from(id.as_str())),
+        }
+    }
+}
+
 #[derive(Serialize)]
-struct Row {
-    id: String,
-    name: String,
-    output: String,
+struct ListRow<'a> {
+    id: &'a str,
+    name: &'a str,
+    output: &'a str,
     index: usize,
     active: bool,
     focused: bool,
     window_count: Option<u32>,
-    #[serde(skip)]
-    trailing_empty_candidate: bool,
 }
 
-struct Snapshot {
-    rows: Vec<Row>,
-    focused: Option<String>,
-}
-
-impl Snapshot {
-    fn checked(mut rows: Vec<Row>) -> io::Result<Self> {
-        rows.sort_unstable_by(|a, b| (&a.output, a.index).cmp(&(&b.output, b.index)));
-        let mut focused = None;
-        let mut expected = 1;
-        let mut active = false;
-        let mut output = "";
-        for row in &rows {
-            if row.output.is_empty() {
-                return Err(io::Error::other("workspace has no output"));
-            }
-            if row.output != output {
-                output = &row.output;
-                expected = 1;
-                active = false;
-            }
-            if row.index != expected {
-                return Err(io::Error::other(format!("non-contiguous or duplicate workspace indices on {output:?}")));
-            }
-            expected += 1;
-            if row.active && std::mem::replace(&mut active, true) {
-                return Err(io::Error::other("multiple active workspaces on one output"));
-            }
-            if row.focused && (!row.active || focused.replace(row.id.clone()).is_some()) {
-                return Err(io::Error::other("inconsistent focused workspace"));
-            }
+impl<'a> From<&'a ZkRow> for ListRow<'a> {
+    fn from(row: &'a ZkRow) -> Self {
+        Self {
+            id: row.id.as_str(),
+            name: row.name.as_str(),
+            output: row.output.as_str(),
+            index: row.index,
+            active: row.active,
+            focused: row.focused,
+            window_count: row.window_count,
         }
-        Ok(Self { rows, focused })
-    }
-
-    fn order(&self) -> Vec<&str> {
-        self.rows.iter().map(|r| r.id.as_str()).collect()
-    }
-
-    fn matches(&self, basis: &Self, ids: &[&str]) -> bool {
-        self.rows.len() == ids.len()
-            && self
-                .rows
-                .iter()
-                .zip(&basis.rows)
-                .zip(ids)
-                .all(|((got, slot), id)| got.id == *id && got.output == slot.output && got.index == slot.index)
     }
 }
 
-async fn read(native: &Native) -> io::Result<Snapshot> {
-    let payload: Box<RawValue> = native.exchange(json!({"cmd":"workspaces"})).await?;
-    // Reuse WinState's stock workspace-family decoder without requesting the
-    // windows family. See the consumer account for a public snapshot API ask.
-    let catalog = wire_workspaces(payload.get().as_bytes(), |_| None).map_err(io::Error::other)?;
-    Snapshot::checked(
-        catalog
-            .workspaces()
-            .map(|row| Row {
-                id: row.id().as_str().to_owned(),
-                name: row.name().unwrap_or_default().to_owned(),
-                output: row.output().unwrap_or_default().to_owned(),
-                index: row.display_index(),
-                active: row.is_active_on_output(),
-                focused: row.is_focused(),
-                window_count: row.native().window_count,
-                trailing_empty_candidate: !row.native().named && !row.native().occupied,
+fn snapshot_matches(now: &RowsSnapshot, basis: &RowsSnapshot, ids: &[&str]) -> bool {
+    now.rows.len() == ids.len()
+        && now
+            .rows
+            .iter()
+            .zip(&basis.rows)
+            .zip(ids)
+            .all(|((got, slot), id)| {
+                got.id.as_str() == *id && got.output == slot.output && got.index == slot.index
             })
-            .collect(),
-    )
 }
 
-type MoveSlots = (usize, usize);
-
-enum Plan<'a> {
-    Boundary(&'a Row),
-    Moves(Vec<MoveSlots>),
-}
-
-fn select(basis: &Snapshot, selectors: &[Selector]) -> io::Result<BTreeSet<usize>> {
-    let focused = basis.rows.iter().position(|r| r.focused);
-    if selectors.is_empty() {
-        return focused
-            .map(|slot| BTreeSet::from([slot]))
-            .ok_or_else(|| io::Error::other("no focused workspace; use a full Umbriel ID with u:"));
+fn map_snapshot_error(err: RowsError) -> io::Error {
+    match err {
+        RowsError::MissingOutput(_) => io::Error::other("workspace has no output"),
+        RowsError::NonContiguousIndices(output) => {
+            io::Error::other(format!("non-contiguous or duplicate workspace indices on {:?}", output.as_str()))
+        }
+        RowsError::MultipleActiveOnOutput(_) => io::Error::other("multiple active workspaces on one output"),
+        RowsError::InconsistentFocused(_) => io::Error::other("inconsistent focused workspace"),
+        other => io::Error::other(other.to_string()),
     }
-    let preferred_output = || {
-        focused
-            .map(|slot| basis.rows[slot].output.as_str())
-            .ok_or_else(|| io::Error::other("no preferred output; use a full Umbriel ID with u:"))
-    };
-    let mut selected = BTreeSet::new();
-    for selector in selectors {
-        let slot = match selector {
-            Selector::Ordinal(index) => {
-                let output = preferred_output()?;
-                basis
-                    .rows
-                    .iter()
-                    .position(|r| r.output == output && r.index == index.get())
-                    .ok_or_else(|| io::Error::other(format!("no row {index} on {output:?}; see `zk rows list`")))?
+}
+
+fn map_plan_error(basis: &RowsSnapshot, selectors: &[Selector], err: RowsError) -> io::Error {
+    match err {
+        RowsError::NoFocusedWorkspace => {
+            if selectors.is_empty() {
+                io::Error::other("no focused workspace; use a full Umbriel ID with u:")
+            } else {
+                io::Error::other("no preferred output; use a full Umbriel ID with u:")
             }
-            Selector::UmbrielId(id) => basis
+        }
+        RowsError::DuplicateSelection(id) => {
+            io::Error::other(format!("duplicate workspace ID {:?} in selection", id.as_str()))
+        }
+        RowsError::AmbiguousSuffix { suffix, output } => io::Error::other(format!(
+            "ambiguous workspace ID suffix {suffix:?} on {:?}; use u:<full-id>",
+            output.as_str()
+        )),
+        RowsError::UnknownSelector => {
+            let pref = basis
                 .rows
                 .iter()
-                .position(|r| r.id == *id)
-                .ok_or_else(|| io::Error::other(format!("unknown Umbriel workspace ID {id:?}; see `zk rows list`")))?,
-            Selector::UmbrielSuffix(id) => {
-                let output = preferred_output()?;
-                // IDs can retain their original prefix after an output transfer.
-                let mut matches = basis
-                    .rows
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, r)| r.output == output && r.id.rsplit_once(':').map_or(r.id.as_str(), |(_, suffix)| suffix) == id);
-                let slot = matches
-                    .next()
-                    .map(|(i, _)| i)
-                    .ok_or_else(|| io::Error::other(format!("unknown Umbriel workspace ID suffix {id:?} on {output:?}; see `zk rows list`")))?;
-                if matches.next().is_some() {
-                    return Err(io::Error::other(format!("ambiguous workspace ID suffix {id:?} on {output:?}; use u:<full-id>")));
+                .find(|r| r.focused)
+                .map(|r| r.output.as_str());
+            for selector in selectors {
+                match selector {
+                    Selector::Ordinal(index) => {
+                        if let Some(output) = pref
+                            && !basis.rows.iter().any(|r| r.output.as_str() == output && r.index == index.get())
+                        {
+                            return io::Error::other(format!("no row {index} on {output:?}; see `zk rows list`"));
+                        }
+                    }
+                    Selector::UmbrielId(id) => {
+                        if !basis.rows.iter().any(|r| r.id.as_str() == id) {
+                            return io::Error::other(format!("unknown Umbriel workspace ID {id:?}; see `zk rows list`"));
+                        }
+                    }
+                    Selector::UmbrielSuffix(suffix) => {
+                        if let Some(output) = pref
+                            && !basis.rows.iter().any(|r| {
+                                r.output.as_str() == output
+                                    && r.id.as_str().rsplit_once(':').map_or(r.id.as_str(), |(_, s)| s) == suffix
+                            })
+                        {
+                            return io::Error::other(format!(
+                                "unknown Umbriel workspace ID suffix {suffix:?} on {output:?}; see `zk rows list`"
+                            ));
+                        }
+                    }
                 }
-                slot
             }
-        };
-        if !selected.insert(slot) {
-            return Err(io::Error::other(format!("duplicate workspace ID {:?} in selection", basis.rows[slot].id)));
+            io::Error::other("selector matched no row; see `zk rows list`")
         }
+        other => map_snapshot_error(other),
     }
-    Ok(selected)
 }
 
-fn plan<'a>(basis: &'a Snapshot, selectors: &[Selector], distance: NonZeroIsize) -> io::Result<Plan<'a>> {
-    let slots = select(basis, selectors)?;
-    let mut moves = Vec::with_capacity(slots.len());
-    if distance.get() > 0 {
-        let bottommost = &basis.rows[*slots.last().expect("nonempty selection")];
-        let mut output = "";
-        let mut limit = 0;
-        for from in slots.into_iter().rev() {
-            let row = &basis.rows[from];
-            if row.output != output {
-                output = &row.output;
-                limit = from + basis.rows[from..].partition_point(|r| r.output == output) - 1;
-                // Stock refuses a final anonymous empty row in dynamic mode.
-                // The workspace family cannot distinguish it from an empty
-                // numbered static slot, so leave that row at the end.
-                if basis.rows[limit].trailing_empty_candidate {
-                    if from == limit {
-                        limit = limit.saturating_sub(1);
-                        continue;
-                    }
-                    limit -= 1;
-                }
-            }
-            let to = from.saturating_add_signed(distance.get()).min(limit);
-            if from != to {
-                moves.push((from, to));
-            }
-            // Keep the next selected row ahead of this one's destination.
-            limit = to.saturating_sub(1);
-        }
-        return Ok(if moves.is_empty() { Plan::Boundary(bottommost) } else { Plan::Moves(moves) });
-    }
-    for from in slots {
-        let row = &basis.rows[from];
-        let to = from
-            .checked_add_signed(distance.get())
-            .filter(|&n| basis.rows.get(n).is_some_and(|other| other.output == row.output));
-        let Some(to) = to else {
-            return Ok(Plan::Boundary(row));
-        };
-        moves.push((from, to));
-    }
-    Ok(Plan::Moves(moves))
+async fn read(native: &Native) -> io::Result<RowsSnapshot> {
+    native.check()?;
+    let endpoint = zk_umbriel::Endpoint::new(&native.path);
+    let core = read_workspaces_core(&endpoint).await.map_err(io::Error::other)?;
+    rows_snapshot(core.view()).map_err(map_snapshot_error)
 }
 
 #[derive(Serialize)]
@@ -286,29 +217,45 @@ async fn action(native: &Native, request: Value, label: &str) -> io::Result<()> 
         .map_err(|error| io::Error::other(format!("{label}: no successful native acknowledgement ({error})")))
 }
 
-async fn apply(native: &Native, basis: &Snapshot, moves: &[MoveSlots]) -> io::Result<()> {
-    let mut order = basis.order();
-    let mut focused = basis.focused.as_deref();
-    let total: usize = moves.iter().map(|&(from, to)| from.abs_diff(to)).sum();
+async fn apply(native: &Native, basis: &RowsSnapshot, moves: &[winstate_query::zk::RowMove]) -> io::Result<()> {
+    let mut order: Vec<&str> = basis.rows.iter().map(|r| r.id.as_str()).collect();
+    let mut focused = basis.focused.as_ref().map(|id| id.as_str());
+    let resolved: Vec<(usize, usize)> = moves
+        .iter()
+        .map(|m| {
+            let from = basis
+                .rows
+                .iter()
+                .position(|r| r.output == m.output && r.index == m.from_index)
+                .expect("planned source slot belongs to basis");
+            let to = basis
+                .rows
+                .iter()
+                .position(|r| r.output == m.output && r.index == m.to_index)
+                .expect("planned destination slot belongs to basis");
+            (from, to)
+        })
+        .collect();
+    let total: usize = resolved.iter().map(|&(from, to)| from.abs_diff(to)).sum();
     let mut done = 0;
-    for &(from, to) in moves {
+    for &(from, to) in &resolved {
         let row = &basis.rows[from];
         let stop = |done: usize, error: io::Error| {
             io::Error::other(format!(
                 "stopped at workspace {:?} after {done}/{total} verified swaps: {error}; inspect `zk rows list` before trying again",
-                row.id
+                row.id.as_str()
             ))
         };
-        if focused != Some(&row.id) {
+        if focused != Some(row.id.as_str()) {
             action(
                 native,
-                json!({"cmd":"action", "action":"workspace-switch", "workspace":row.index, "output":row.output}),
+                json!({"cmd":"action", "action":"workspace-switch", "workspace":row.index, "output":row.output.as_str()}),
                 "workspace-switch",
             )
             .await
             .map_err(|error| stop(done, error))?;
             let now = read(native).await.map_err(|error| stop(done, error))?;
-            if !now.matches(basis, &order) || now.focused.as_deref() != Some(&row.id) {
+            if !snapshot_matches(&now, basis, &order) || now.focused.as_ref().map(|id| id.as_str()) != Some(row.id.as_str()) {
                 return Err(stop(done, io::Error::other("switch did not leave the expected order and focus")));
             }
         }
@@ -321,23 +268,23 @@ async fn apply(native: &Native, basis: &Snapshot, moves: &[MoveSlots]) -> io::Re
                 .await
                 .map_err(|error| stop(done, error))?;
             let now = read(native).await.map_err(|error| stop(done, error))?;
-            if now.matches(basis, &order) {
+            if snapshot_matches(&now, basis, &order) {
                 return Err(stop(
                     done,
                     io::Error::other("Umbriel acknowledged the action but did not move the row (possibly a reserved empty workspace)"),
                 ));
             }
             order.swap(slot, next);
-            if !now.matches(basis, &order) {
+            if !snapshot_matches(&now, basis, &order) {
                 return Err(stop(done, io::Error::other("observed order differs from the requested swap")));
             }
             done += 1;
-            if now.focused.as_deref() != Some(&row.id) && done < total {
+            if now.focused.as_ref().map(|id| id.as_str()) != Some(row.id.as_str()) && done < total {
                 return Err(stop(done, io::Error::other("focus changed")));
             }
             slot = next;
         }
-        focused = Some(&row.id);
+        focused = Some(row.id.as_str());
     }
     Ok(())
 }
@@ -360,26 +307,31 @@ pub(crate) async fn run(cmd: RowsCommand) -> io::Result<()> {
     let native = Native::open(cmd.socket)?;
     let basis = read(&native).await?;
     let args = match cmd.operation {
-        Some(Operation::List) => return print_json(&basis.rows),
+        Some(Operation::List) => {
+            let rows: Vec<ListRow<'_>> = basis.rows.iter().map(ListRow::from).collect();
+            return print_json(&rows);
+        }
         Some(Operation::Move(args)) => args,
         None => implicit,
     };
-    let planned = match plan(&basis, &args.selectors, args.count.unwrap_or(NonZeroIsize::new(1).unwrap()))? {
-        Plan::Boundary(row) => {
-            return print_json(json!({"status":"boundary", "id":row.id, "output":row.output}));
+    let query_selectors: Vec<RowSelector> = args.selectors.iter().map(Selector::to_query).collect();
+    let distance = args.count.unwrap_or(NonZeroIsize::new(1).unwrap()).get();
+    let planned = match rows_plan(&basis, &query_selectors, distance).map_err(|err| map_plan_error(&basis, &args.selectors, err))? {
+        RowPlan::Boundary(row) => {
+            return print_json(json!({"status":"boundary", "id":row.id.as_str(), "output":row.output.as_str()}));
         }
-        Plan::Moves(moves) => moves,
+        RowPlan::Moves(moves) => moves,
     };
     if !args.dry_run {
         apply(&native, &basis, &planned).await?;
     }
     let moves: Vec<_> = planned
         .iter()
-        .map(|&(from, to)| Move {
-            id: &basis.rows[from].id,
-            output: &basis.rows[from].output,
-            from: basis.rows[from].index,
-            to: basis.rows[to].index,
+        .map(|m| Move {
+            id: m.id.as_str(),
+            output: m.output.as_str(),
+            from: m.from_index,
+            to: m.to_index,
         })
         .collect();
     print_json(json!({"status":if args.dry_run { "preview" } else { "moved" }, "moves":moves}))

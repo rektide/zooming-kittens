@@ -12,6 +12,10 @@ umbriel-tracking = { path = "../../../umbriel-rs/crates/tracking" }
 serde = "1"
 kubeless-view-impact = { version = "=0.42.0", path = "../../../kubeless/view/impact" }
 tokio = { version = "1.49.0", features = ["macros", "rt", "sync", "time"] }
+winstate-model = { path = "../../../winstate/model" }
+winstate-layout-umbriel = { path = "../../../winstate/layout/umbriel" }
+winstate-reactive = { path = "../../../winstate/reactive" }
+winstate-umbriel = { path = "../../../winstate/backend/umbriel", default-features = false, features = ["reactive"] }
 
 [dev-dependencies]
 zk-longcat = { path = "../../layout/longcat" }

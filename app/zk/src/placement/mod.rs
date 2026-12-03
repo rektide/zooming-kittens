@@ -6,17 +6,25 @@ use serde::{Deserialize, Serialize};
 use std::{io, path::PathBuf, time::Duration};
 use tokio::{
     signal::unix::{SignalKind, signal},
+    sync::oneshot,
     time::{sleep, timeout},
 };
-use winstate::{
-    live::Status,
-    umbriel::{DesktopWatch, Umbriel},
+use winstate_umbriel::{
+    model::{Selection, read_core},
+    reactive::{UmbrielReactiveDriver, UmbrielReactiveOptions},
 };
 
 use crate::umbriel_ipc::{Native, SocketId};
 
 pub(crate) use lookup::Direction;
 use lookup::{Anchor, Placement, lookup};
+
+const PLACE_SELECTION: Selection = Selection {
+    windows: true,
+    workspaces: true,
+    outputs: false,
+    layout_state: false,
+};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -77,11 +85,41 @@ pub async fn serve(cmd: OracleCommand) -> io::Result<()> {
     let native = Native::open(cmd.socket)?;
     let path = rpc_path(cmd.oracle_socket)?;
     let mut term = signal(SignalKind::terminate())?;
-    let watch = DesktopWatch::open(&native.path)
-        .await
-        .map_err(io::Error::other)?;
+    let mut driver = UmbrielReactiveDriver::open(
+        &native.path,
+        UmbrielReactiveOptions {
+            selection: PLACE_SELECTION,
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(io::Error::other)?;
     native.check()?;
-    let source = watch.source();
+    let collector = driver.collector().clone();
+    let source = driver.source_id();
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    // Drive this single non-reconnecting watch. Family-scoped decode rejections
+    // stay connected and recover on the next valid frame; stream disconnects
+    // emit a Gap (serving `layout unavailable`) without opening a second socket.
+    let driver_task = tokio::spawn(async move {
+        loop {
+            if !driver.is_connected() {
+                let _ = (&mut stop_rx).await;
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = &mut stop_rx => break,
+                step = driver.step() => {
+                    if step.is_err() {
+                        let _ = (&mut stop_rx).await;
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = driver.close().await;
+    });
     let server = rpc::Server::bind(&path)?;
     let answer = |q: Question| {
         if q.compositor != native.id {
@@ -90,26 +128,16 @@ pub async fn serve(cmd: OracleCommand) -> io::Result<()> {
             ));
         }
         native.check()?;
-        let cut = source.current();
-        let desktop = cut.desktop().ok_or_else(|| {
-            let reason = match (cut.windows(), cut.workspaces()) {
-                (Status::Stale { cause, .. }, _) | (_, Status::Stale { cause, .. }) => {
-                    cause.to_string()
-                }
-                _ => format!("waiting for windows and workspaces ({:?})", cut.phase()),
-            };
-            io::Error::other(format!("layout unavailable: {reason}"))
-        })?;
-        lookup(desktop, &q.anchor, |id| {
-            cut.window_key(id).map(|key| key.first_seen)
-        })
+        let cut = collector.cut();
+        lookup(cut.view(source), &q.anchor)
     };
     let result = tokio::select! {
         result = server.serve(answer) => result,
         stop = tokio::signal::ctrl_c() => stop,
         _ = term.recv() => Ok(()),
     };
-    watch.shutdown().await?;
+    let _ = stop_tx.send(());
+    let _ = driver_task.await;
     result
 }
 
@@ -131,13 +159,11 @@ impl Oracle {
                     .await
             }
             Self::Local => {
-                let (path, anchor) = (native.path.clone(), anchor.clone());
-                tokio::task::spawn_blocking(move || {
-                    let backend = Umbriel::new(path).map_err(io::Error::other)?;
-                    let desktop = backend.read_desktop().map_err(io::Error::other)?;
-                    lookup(&desktop, &anchor, |_| None)
-                })
-                .await?
+                let endpoint = zk_umbriel::Endpoint::new(&native.path);
+                let core = read_core(&endpoint, PLACE_SELECTION)
+                    .await
+                    .map_err(io::Error::other)?;
+                lookup(core.view(), anchor)
             }
         }
     }

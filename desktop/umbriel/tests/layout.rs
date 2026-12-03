@@ -198,3 +198,82 @@ async fn layout_source_is_coherent_and_ignores_other_family_focus() {
     let _ = finish.send(());
     peer.await.unwrap();
 }
+
+#[tokio::test]
+async fn winstate_backed_layout_preserves_exact_f64_weights_and_isolates_cramped_columns() {
+    let mut exact = column();
+    exact.basis.weights.rows = vec![1.0_f64 / 11.0_f64, 10.0_f64 / 11.0_f64];
+    let projected = zk_umbriel::layout::allocation(&exact).unwrap();
+    let decoded_basis: LayoutBasis = umbriel_protocol::codec::decode(&projected.basis).unwrap();
+    assert_eq!(
+        decoded_basis.weights.rows[0].to_bits(),
+        (1.0_f64 / 11.0_f64).to_bits(),
+        "CAS basis must preserve bit-exact f64 weights"
+    );
+    assert_eq!(
+        decoded_basis.weights.rows[1].to_bits(),
+        (10.0_f64 / 11.0_f64).to_bits()
+    );
+
+    let mut cramped = column();
+    cramped.basis.column = 1;
+    cramped.basis.members[0].id = "c1".into();
+    cramped.basis.members[1].id = "c2".into();
+    cramped.geometry[0].id = "c1".into();
+    cramped.geometry[1].id = "c2".into();
+    cramped.row_budget = 19;
+    cramped.top_gap = 0;
+    cramped.bottom_gap = 0;
+    cramped.cross_span = 19;
+    assert!(
+        zk_umbriel::layout::allocation(&cramped).is_err(),
+        "cramped column must be refused by check_allocatable"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("socket");
+    let listener = UnixListener::bind(&path).unwrap();
+    let (finish, wait) = tokio::sync::oneshot::channel();
+    let peer = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let (read, mut write) = socket.into_split();
+        let mut line = String::new();
+        BufReader::new(read).read_line(&mut line).await.unwrap();
+        let state = LayoutState {
+            version: 1,
+            instance: "instance".into(),
+            active: Some("a".into()),
+            columns: vec![exact, cramped],
+            unsupported_workspaces: vec![],
+        };
+        let frame = serde_json::json!({"event":"layout-state","data":state}).to_string() + "\n";
+        write.write_all(frame.as_bytes()).await.unwrap();
+        let _ = wait.await;
+    });
+    let (source, mut observer) = zk_umbriel::subscribe_layout(
+        zk_umbriel::Endpoint::new(path),
+        SourceId::new(Backend::Umbriel, "test"),
+        zk_umbriel::Options::default(),
+    )
+    .await
+    .unwrap();
+    let capture = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let capture = observer.recv().await.unwrap().after.clone();
+            if capture.is_ready() {
+                break capture;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        capture.allocations.len(),
+        1,
+        "cramped sibling column must be skipped without dropping the allocatable column"
+    );
+    assert!(capture.control_status.as_ref().unwrap().is_current());
+    source.shutdown().await.unwrap();
+    let _ = finish.send(());
+    peer.await.unwrap();
+}

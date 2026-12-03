@@ -1,115 +1,21 @@
-//! Native layout authority and allocation compilation. Opaque semantic-model
+//! Native layout authority and allocation compilation, powered by
+//! `winstate-layout-umbriel` and `winstate-umbriel`. Opaque semantic-model
 //! payloads are produced and consumed here; no other adapter interprets them.
-use std::{collections::BTreeSet, sync::Arc};
+use std::sync::Arc;
 use umbriel_protocol::{codec, model::*};
+use winstate_layout_umbriel::{
+    SecondaryAxis as WinstateSecondaryAxis, UmbrielActiveFocus, UmbrielColumnRef,
+    UmbrielLayoutInputs, UmbrielLayoutOutcome, check_umbriel_native,
+};
+use winstate_model::{
+    Commit, CommitPayload, CommitSeq, CommitTiming, CoreState, Epoch as WinstateEpoch,
+    InstanceIdentity, LayoutDomain, SourceId as WinstateSourceId,
+};
+use winstate_reactive::DesktopCut;
+use winstate_umbriel::model::{
+    ModelError, UmbrielDecoder, layout_state_available, to_protocol_layout_basis,
+};
 use zk_desktop::*;
-
-pub(crate) struct Reducer {
-    tracker: umbriel_tracking::Tracker,
-    current: Arc<DesktopCapture>,
-}
-impl Reducer {
-    pub fn new(source: SourceId) -> Self {
-        let mut capture = DesktopCapture::empty(
-            Scope {
-                source,
-                epoch: Epoch(0),
-            },
-            Capabilities::READ_ONLY,
-        );
-        capture.control_status = Some(FamilyStatus::default());
-        Self {
-            tracker: umbriel_tracking::Tracker::new(
-                &[umbriel_protocol::envelope::Family::LayoutState],
-                false,
-            ),
-            current: Arc::new(capture),
-        }
-    }
-    pub fn capture(&self) -> Arc<DesktopCapture> {
-        self.current.clone()
-    }
-    pub fn loss(&mut self, reason: LossReason) -> DesktopUpdate {
-        self.tracker.lost();
-        let mut after = (*self.current).clone();
-        after.connected = false;
-        after
-            .control_status
-            .as_mut()
-            .expect("control family")
-            .stale(reason.clone());
-        after.version.0 += 1;
-        let after = Arc::new(after);
-        let update = DesktopUpdate::new(
-            self.current.clone(),
-            after.clone(),
-            Continuity::Discontinuous(reason),
-        );
-        self.current = after;
-        update
-    }
-    pub fn apply(
-        &mut self,
-        now: std::time::Duration,
-        observation: umbriel_client::Observation,
-    ) -> Result<Option<DesktopUpdate>, crate::ReduceError> {
-        use umbriel_tracking::Update;
-        let continuity = match self.tracker.observe(now, observation) {
-            Update::Ignored => return Ok(None),
-            Update::Epoch { .. } => Continuity::Discontinuous(LossReason::EpochChanged),
-            Update::Gap { .. } => return Ok(Some(self.loss(LossReason::Disconnected))),
-            Update::Rejected { .. } => return Ok(Some(self.loss(LossReason::InvalidSnapshot))),
-            Update::Installed { before, .. } => {
-                if before.stamp.is_none() {
-                    Continuity::Initial
-                } else {
-                    Continuity::Continuous
-                }
-            }
-        };
-        let snapshot = self.tracker.inventory().snapshot();
-        let status = snapshot.layout.status;
-        let mut after = DesktopCapture::empty(
-            Scope {
-                source: self.current.scope.source.clone(),
-                epoch: Epoch(snapshot.epoch),
-            },
-            Capabilities {
-                reported_groups: true,
-                height_by_id: false,
-                relative_edge_by_id: false,
-                atomic_multiwindow: true,
-                native_revision_precondition: false,
-                exact_restore: true,
-            },
-        );
-        after.version.0 = self.current.version.0 + 1;
-        after.connected = snapshot.connected;
-        let health = if status.is_ready() {
-            Health::Current
-        } else if status.stamp.is_some() {
-            Health::Stale(LossReason::EpochChanged)
-        } else {
-            Health::Unseen
-        };
-        after.control_status = Some(FamilyStatus {
-            stamp: status.stamp.map(|s| FamilyStamp {
-                epoch: Epoch(s.epoch),
-                position: s.position,
-            }),
-            health,
-        });
-        if status.is_ready()
-            && let Some(state) = snapshot.layout.entries().get(&())
-        {
-            project(&mut after, state).map_err(crate::ReduceError)?;
-        }
-        let after = Arc::new(after);
-        let update = DesktopUpdate::new(self.current.clone(), after.clone(), continuity);
-        self.current = after;
-        Ok(Some(update))
-    }
-}
 
 fn encode(value: &impl serde::Serialize) -> Result<Arc<[u8]>, String> {
     let mut bytes = Vec::new();
@@ -117,221 +23,222 @@ fn encode(value: &impl serde::Serialize) -> Result<Arc<[u8]>, String> {
     Ok(bytes.into())
 }
 
-pub fn allocation(column: &LayoutColumn) -> Result<ConditionalAllocation, String> {
-    let basis = &column.basis;
-    if !basis.supported
-        || basis.tabbed
-        || basis.members.is_empty()
-        || basis.members.len() > 128
-        || column.geometry.len() != basis.members.len()
-        || basis.weights.rows.len() != basis.members.len()
-        || basis.instance.is_empty()
-        || basis.workspace.is_empty()
-        || basis.output.is_empty()
-        || basis.column < 0
-        || column.top_gap < 0
-        || column.bottom_gap < 0
-        || column.row_budget <= 0
-        || i64::from(column.cross_span)
-            != i64::from(column.row_budget)
-                + i64::from(column.top_gap)
-                + i64::from(column.bottom_gap)
-        || basis
-            .weights
-            .rows
-            .iter()
-            .any(|v| !v.is_finite() || *v <= 0.0)
-        || !basis.weights.top.is_finite()
-        || basis.weights.top < 0.0
-        || !basis.weights.bottom.is_finite()
-        || basis.weights.bottom < 0.0
-    {
-        return Err("invalid supported native column".into());
-    }
-    let vertical = basis.axis == SecondaryAxis::Vertical;
-    let mut members = Vec::new();
-    let mut ids = BTreeSet::new();
-    let mut decorations = 0u32;
-    for (member, geometry) in basis.members.iter().zip(&column.geometry) {
-        if member.id.is_empty()
-            || !ids.insert(&member.id)
-            || geometry.id != member.id
-            || member.fullscreen
-            || member.maximized
-            || member.maximized_to_edges
-            || member.floating
-            || member.title_bar_height < 0
-            || geometry.committed_content.width < 0
-            || geometry.committed_content.height < 0
-        {
-            return Err("invalid native member".into());
-        }
-        let decoration = if vertical {
-            member.title_bar_height as u32
-        } else {
-            0
-        };
-        let c = &member.constraints;
-        let (minimum, maximum, target) = if vertical {
-            (c.min_height, c.max_height, geometry.target_content.height)
-        } else {
-            (c.min_width, c.max_width, geometry.target_content.width)
-        };
-        if minimum < 0 || maximum < 0 || target <= 0 {
-            return Err("invalid native bounds/target".into());
-        }
-        let minimum = (minimum as u32).saturating_sub(decoration).max(1);
-        let maximum = if maximum == 0 {
-            None
-        } else {
-            Some(
-                (maximum as u32)
-                    .checked_sub(decoration)
-                    .ok_or("decoration exceeds maximum")?,
-            )
-        };
-        if maximum.is_some_and(|max| max < minimum) {
-            return Err("inverted native bounds".into());
-        }
-        decorations = decorations
-            .checked_add(decoration)
-            .ok_or("decoration overflow")?;
-        members.push(AllocationMember {
-            target_content: target as u32,
-            decoration,
-            minimum,
-            maximum,
-        });
-    }
-    let content_budget = (column.row_budget as u32)
-        .checked_sub(decorations)
-        .ok_or("decorations exceed row budget")?;
+/// Projects one coupled Winstate [`UmbrielColumnRef`] into ZK's
+/// [`ConditionalAllocation`], using Winstate's canonical solver-feasibility
+/// check (`check_allocatable`) and lossless CAS basis reconstruction
+/// (`to_protocol_layout_basis`).
+pub fn allocation_from_winstate(col_ref: UmbrielColumnRef<'_>) -> Result<ConditionalAllocation, String> {
+    let alloc = col_ref.check_allocatable().map_err(|e| e.to_string())?;
+    let basis = to_protocol_layout_basis(col_ref);
     let mut context = basis.clone();
     context.weights = LayoutWeights {
         rows: Vec::new(),
         top: 0.0,
         bottom: 0.0,
     };
+    let members = alloc
+        .member_bounds
+        .into_iter()
+        .map(|b| AllocationMember {
+            target_content: b.target_content,
+            decoration: b.decoration,
+            minimum: b.min_eff,
+            maximum: b.max_eff,
+        })
+        .collect();
     Ok(ConditionalAllocation {
-        basis: encode(basis)?,
+        basis: encode(&basis)?,
         context: encode(&context)?,
         restore_payload: encode(&basis.weights)?,
-        content_budget,
+        content_budget: alloc.content_budget,
         members,
-        edge_gaps: (column.top_gap as u32, column.bottom_gap as u32),
+        edge_gaps: (col_ref.top_gap as u32, col_ref.bottom_gap as u32),
     })
 }
 
-pub(crate) fn project(capture: &mut DesktopCapture, state: &LayoutState) -> Result<(), String> {
-    if state.version != 1
-        || state.instance.is_empty()
-        || state.active.as_ref().is_some_and(|id| id.is_empty())
-        || state.columns.len() > 512
-    {
-        return Err("unsupported/invalid layout-state version or size".into());
+/// Validates and projects a standalone wire [`LayoutColumn`] (e.g. from a
+/// `LayoutAllocationResult` receipt or unit test) through the exact same
+/// Winstate `UmbrielDecoder` + `check_allocatable` + `to_protocol_layout_basis`
+/// pipeline used by live observation.
+pub fn allocation(column: &LayoutColumn) -> Result<ConditionalAllocation, String> {
+    let synthetic = LayoutState {
+        version: 1,
+        instance: column.basis.instance.clone(),
+        active: None,
+        columns: vec![column.clone()],
+        unsupported_workspaces: Vec::new(),
+    };
+    let mut raw = Vec::new();
+    codec::encode(&synthetic, &mut raw).map_err(|e| e.to_string())?;
+
+    let mut core = CoreState::new();
+    core.mark_windows_not_selected();
+    core.mark_workspaces_not_selected();
+    core.mark_outputs_not_selected();
+    core.mark_seats_not_selected();
+    core.mark_groups_not_selected();
+
+    let source = WinstateSourceId(1);
+    let epoch = WinstateEpoch::INITIAL;
+    core.apply(Commit::new(
+        CommitSeq(1),
+        source,
+        epoch,
+        CommitPayload::RegisterSource {
+            identity: InstanceIdentity::new("umbriel"),
+            continuous: false,
+        },
+    ))
+    .map_err(|e| e.to_string())?;
+
+    let mut decoder = UmbrielDecoder::new();
+    let commit = decoder
+        .decode_layout_state(CommitSeq(2), source, epoch, CommitTiming::default(), &raw)
+        .map_err(|e| e.to_string())?;
+    let meta = commit.meta();
+    let (delta, layout_write) = core.apply_with_layout(commit).map_err(|e| e.to_string())?;
+    let mut inputs = UmbrielLayoutInputs::new();
+    if let Some(lw) = layout_write {
+        inputs.apply(&core, meta, &delta, lw.umbriel);
     }
+
+    let ws_id = winstate_model::WorkspaceId::from(column.basis.workspace.as_str());
+    let checked = check_umbriel_native(&core, &inputs, source, &ws_id);
+    match checked.outcome {
+        UmbrielLayoutOutcome::Supported(layout) => {
+            let col_ref = layout
+                .column_ref(0)
+                .ok_or_else(|| "missing validated column".to_string())?;
+            allocation_from_winstate(col_ref)
+        }
+        UmbrielLayoutOutcome::Invalid(err) => Err(err.to_string()),
+        other => Err(format!("column unavailable: {other:?}")),
+    }
+}
+
+/// Projects a live Winstate [`DesktopCut`] (running in `layout-state`-only mode)
+/// into ZK's [`DesktopCapture`].
+pub(crate) fn project_from_cut(
+    capture: &mut DesktopCapture,
+    cut: &DesktopCut,
+    source: WinstateSourceId,
+) -> Result<(), String> {
+    let view = cut.view(source);
     let scope = capture.scope.clone();
-    capture.active_window = state.active.as_ref().map(|id| WindowKey {
-        scope: scope.clone(),
-        native: NativeId::Text(id.clone()),
-    });
-    let mut all_ids = BTreeSet::new();
-    for column in &state.columns {
-        let basis = &column.basis;
-        if basis.instance != state.instance {
-            return Err("mixed native instances".into());
-        }
-        // Unsupported groups remain outside the controller; their active ID is
-        // still a coherent outside-group focus observation.
-        if !basis.supported {
-            continue;
-        }
-        let evidence = allocation(column)?;
-        let workspace = WorkspaceKey {
+
+    capture.active_window = match view.umbriel_active() {
+        UmbrielActiveFocus::Observed(Some(id)) => Some(WindowKey {
             scope: scope.clone(),
-            native: NativeId::Text(basis.workspace.clone()),
-        };
-        let key = GroupKey {
-            workspace: workspace.clone(),
-            position: NativeId::Number(basis.column as u64),
-        };
-        let mut members = Vec::new();
-        for (member, geometry) in basis.members.iter().zip(&column.geometry) {
-            if !all_ids.insert(member.id.clone()) {
-                return Err("member appears in multiple groups".into());
+            native: NativeId::Text(id.as_str().to_owned()),
+        }),
+        UmbrielActiveFocus::Observed(None)
+        | UmbrielActiveFocus::Waiting
+        | UmbrielActiveFocus::Lost => None,
+    };
+
+    let Some(src_inputs) = cut.layouts.umbriel.for_source(source) else {
+        return Ok(());
+    };
+
+    for ws_id in src_inputs.inputs().keys() {
+        let checked = view.native_umbriel(ws_id);
+        let layout = match checked.outcome {
+            UmbrielLayoutOutcome::Supported(layout) => layout,
+            UmbrielLayoutOutcome::Unsupported { .. } => continue,
+            UmbrielLayoutOutcome::Invalid(err) => return Err(err.to_string()),
+            UmbrielLayoutOutcome::MissingEvidence(_) | UmbrielLayoutOutcome::RetiredLife => {
+                continue;
             }
-            let id = WindowKey {
-                scope: scope.clone(),
-                native: NativeId::Text(member.id.clone()),
+        };
+
+        for col_ref in layout.supported_column_refs() {
+            // Cramped or otherwise solver-ineligible columns stay outside
+            // Longcat control without tearing down the rest of the snapshot.
+            let Ok(evidence) = allocation_from_winstate(col_ref) else {
+                continue;
             };
-            members.push(id.clone());
-            capture.windows.insert(
-                id.clone(),
-                WindowView {
-                    key: id.clone(),
-                    workspace: Some(workspace.clone()),
-                    group: Some(key.clone()),
-                    output: None,
-                    presentation: Presentation::default(),
-                    placement: Placement::Tiled,
-                    title: None,
-                    app_id: None,
-                    pid: None,
-                    active: capture.active_window.as_ref() == Some(&id),
-                    geometry: Geometry {
-                        content_size: Some(Size {
-                            width: geometry.committed_content.width as f64,
-                            height: geometry.committed_content.height as f64,
-                        }),
-                        tile_size: Some(Size {
-                            width: geometry.target_tile.width as f64,
-                            height: geometry.target_tile.height as f64,
-                        }),
-                        target_position: Some(Point {
-                            x: geometry.target_content.x as f64,
-                            y: geometry.target_content.y as f64,
-                        }),
-                        ..Geometry::default()
+            let workspace = WorkspaceKey {
+                scope: scope.clone(),
+                native: NativeId::Text(col_ref.workspace().as_str().to_owned()),
+            };
+            let key = GroupKey {
+                workspace: workspace.clone(),
+                position: NativeId::Number(col_ref.column as u64),
+            };
+            let mut members = Vec::with_capacity(col_ref.members.len());
+            for member in &col_ref.members {
+                let id = WindowKey {
+                    scope: scope.clone(),
+                    native: NativeId::Text(member.id.as_str().to_owned()),
+                };
+                members.push(id.clone());
+                capture.windows.insert(
+                    id.clone(),
+                    WindowView {
+                        key: id.clone(),
+                        workspace: Some(workspace.clone()),
+                        group: Some(key.clone()),
+                        output: None,
+                        presentation: Presentation::default(),
+                        placement: Placement::Tiled,
+                        title: None,
+                        app_id: None,
+                        pid: None,
+                        active: capture.active_window.as_ref() == Some(&id),
+                        geometry: Geometry {
+                            content_size: Some(Size {
+                                width: member.geometry.committed_content.width as f64,
+                                height: member.geometry.committed_content.height as f64,
+                            }),
+                            tile_size: Some(Size {
+                                width: member.geometry.target_tile.width as f64,
+                                height: member.geometry.target_tile.height as f64,
+                            }),
+                            target_position: Some(Point {
+                                x: member.geometry.target_content.x as f64,
+                                y: member.geometry.target_content.y as f64,
+                            }),
+                            ..Geometry::default()
+                        },
                     },
+                );
+            }
+            capture.workspaces.insert(
+                workspace.clone(),
+                WorkspaceView {
+                    key: workspace,
+                    name: None,
+                    output: Some(col_ref.output.as_str().to_owned()),
+                    active: false,
+                    focused: false,
+                    layout: Some("scrolling".into()),
+                    geometry: None,
+                    grouping: Evidence::Reported,
                 },
             );
+            if capture
+                .groups
+                .insert(
+                    key.clone(),
+                    GroupView {
+                        key: key.clone(),
+                        members,
+                        secondary_axis: Some(match col_ref.axis {
+                            WinstateSecondaryAxis::Vertical => Axis::Vertical,
+                            WinstateSecondaryAxis::Horizontal => Axis::Horizontal,
+                        }),
+                        edge_eligibility: EdgeEligibility::NotSupported,
+                        membership: Evidence::Reported,
+                        bounds: None,
+                        geometry_evidence: Evidence::Reported,
+                    },
+                )
+                .is_some()
+            {
+                return Err("duplicate native column".into());
+            }
+            capture.allocations.insert(key, evidence);
         }
-        capture.workspaces.insert(
-            workspace.clone(),
-            WorkspaceView {
-                key: workspace,
-                name: None,
-                output: Some(basis.output.clone()),
-                active: false,
-                focused: false,
-                layout: Some("scrolling".into()),
-                geometry: None,
-                grouping: Evidence::Reported,
-            },
-        );
-        if capture
-            .groups
-            .insert(
-                key.clone(),
-                GroupView {
-                    key: key.clone(),
-                    members,
-                    secondary_axis: Some(if basis.axis == SecondaryAxis::Vertical {
-                        Axis::Vertical
-                    } else {
-                        Axis::Horizontal
-                    }),
-                    edge_eligibility: EdgeEligibility::NotSupported,
-                    membership: Evidence::Reported,
-                    bounds: None,
-                    geometry_evidence: Evidence::Reported,
-                },
-            )
-            .is_some()
-        {
-            return Err("duplicate native column".into());
-        }
-        capture.allocations.insert(key, evidence);
     }
     Ok(())
 }
@@ -402,20 +309,11 @@ pub enum Transmission {
 }
 
 pub async fn available(endpoint: &umbriel_client::Endpoint) -> Result<bool, umbriel_client::Error> {
-    match endpoint
-        .query::<LayoutState>(layout_state_request(), &umbriel_client::Options::default())
-        .await
-    {
-        Ok(state) if state.version == 1 => Ok(true),
-        Ok(_) => Err(umbriel_client::Error::InvalidOptions(
-            "unsupported layout-state schema version",
-        )),
-        Err(umbriel_client::Error::Remote(message))
-            if message == "unknown command: layout-state" =>
-        {
-            Ok(false)
-        }
-        Err(error) => Err(error),
+    match layout_state_available(endpoint).await {
+        Ok(avail) => Ok(avail),
+        Err(ModelError::Client(err)) => Err(err),
+        Err(ModelError::Io(err)) => Err(umbriel_client::Error::Connect(err)),
+        Err(err) => Err(umbriel_client::Error::Remote(err.to_string())),
     }
 }
 
