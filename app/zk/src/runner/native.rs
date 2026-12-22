@@ -127,7 +127,7 @@ pub async fn subscribe(
             "feature `niri` is disabled in this build",
         )),
         #[cfg(feature = "umbriel")]
-        Backend::Umbriel => {
+        Backend::Umbriel | Backend::WinstateUmbriel => {
             let endpoint = match &command.socket {
                 Some(path) => zk_umbriel::Endpoint::new(path.clone()),
                 None => zk_umbriel::Discovery::from_env()
@@ -140,12 +140,21 @@ pub async fn subscribe(
                     delay: std::time::Duration::from_millis(250),
                     max_attempts: 8,
                 };
-                let (owner, observer) = zk_umbriel::subscribe(
-                    endpoint,
-                    SourceId::new(zk_desktop::Backend::Umbriel, "longcat"),
-                    options,
-                )
-                .await
+                let (owner, observer) = if command.backend == Backend::WinstateUmbriel {
+                    zk_umbriel::subscribe_winstate_stock(
+                        endpoint,
+                        SourceId::new(zk_desktop::Backend::Umbriel, "longcat"),
+                        options,
+                    )
+                    .await
+                } else {
+                    zk_umbriel::subscribe(
+                        endpoint,
+                        SourceId::new(zk_desktop::Backend::Umbriel, "longcat"),
+                        options,
+                    )
+                    .await
+                }
                 .map_err(io::Error::other)?;
                 return Ok((Owner::Umbriel(owner), observer, None));
             }
@@ -204,7 +213,7 @@ pub async fn subscribe(
             ))
         }
         #[cfg(not(feature = "umbriel"))]
-        Backend::Umbriel => Err(io::Error::new(
+        Backend::Umbriel | Backend::WinstateUmbriel => Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "feature `umbriel` is disabled in this build",
         )),

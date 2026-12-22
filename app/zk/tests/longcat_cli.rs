@@ -214,3 +214,136 @@ fn check_stock_dry_run(file: &str, env: Option<&str>, cli: Option<&str>, expecte
         .unwrap();
     assert_eq!(record["focus_sizing"], expected);
 }
+
+#[cfg(feature = "umbriel")]
+#[test]
+fn winstate_umbriel_backend_supports_stock_and_direct_conditional_dry_run() {
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        os::unix::net::UnixListener,
+    };
+
+    // 1. Stock mode on --backend winstate-umbriel.
+    let dir = tempfile::tempdir().unwrap();
+    let stock_sock = dir.path().join("ws-stock.sock");
+    let listener = UnixListener::bind(&stock_sock).unwrap();
+    let peer = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(stream.try_clone().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+            serde_json::json!({"cmd":"subscribe","events":["windows","workspaces","outputs"]})
+        );
+        stream.write_all(b"{\"event\":\"windows\",\"data\":[]}\n{\"event\":\"workspaces\",\"data\":[]}\n{\"event\":\"outputs\",\"data\":[]}\n").unwrap();
+        let mut rest = Vec::new();
+        let _ = stream.read_to_end(&mut rest);
+        assert!(rest.is_empty(), "stock dry-run sent a native request");
+    });
+    let output = Command::new(env!("CARGO_BIN_EXE_zk"))
+        .env_clear()
+        .env("XDG_CONFIG_HOME", dir.path())
+        .args([
+            "longcat",
+            "--backend",
+            "winstate-umbriel",
+            "--dry-run",
+            "--limit",
+            "1",
+            "--socket",
+            stock_sock.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    peer.join().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.lines().any(|line| {
+        let row: serde_json::Value = serde_json::from_str(line).unwrap();
+        row["type"] == "longcat-feedback" && row["ready"] == true
+    }));
+
+    // 2. Conditional mode on --backend winstate-umbriel (direct M3 runner).
+    let cond_sock = dir.path().join("ws-cond.sock");
+    let listener = UnixListener::bind(&cond_sock).unwrap();
+    let peer = std::thread::spawn(move || {
+        // Conn 1: availability probe `layout-state`
+        let (mut probe, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(probe.try_clone().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+            serde_json::json!({"cmd":"layout-state"})
+        );
+        let state = serde_json::json!({
+            "version": 1,
+            "instance": "inst",
+            "active": null,
+            "columns": [],
+            "unsupported_workspaces": []
+        });
+        writeln!(probe, "{}", serde_json::json!({"ok": state})).unwrap();
+        drop(probe);
+
+        // Conn 2: subscribe `["layout-state"]`
+        let (mut stream, _) = listener.accept().unwrap();
+        line.clear();
+        BufReader::new(stream.try_clone().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+            serde_json::json!({"cmd":"subscribe","events":["layout-state"]})
+        );
+        writeln!(
+            stream,
+            "{}",
+            serde_json::json!({"event": "layout-state", "data": state})
+        )
+        .unwrap();
+        let mut rest = Vec::new();
+        let _ = stream.read_to_end(&mut rest);
+        assert!(rest.is_empty(), "conditional dry-run sent a native request");
+    });
+    let output = Command::new(env!("CARGO_BIN_EXE_zk"))
+        .env_clear()
+        .env("XDG_CONFIG_HOME", dir.path())
+        .args([
+            "longcat",
+            "--backend",
+            "winstate-umbriel",
+            "--umbriel-control",
+            "conditional",
+            "--dry-run",
+            "--limit",
+            "1",
+            "--socket",
+            cond_sock.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    peer.join().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.lines().any(|line| {
+        let row: serde_json::Value = serde_json::from_str(line).unwrap();
+        row["type"] == "longcat"
+            && row["engine"] == "winstate-umbriel-conditional"
+            && row["ready"] == true
+    }));
+}

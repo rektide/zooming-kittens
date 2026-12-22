@@ -22,9 +22,13 @@ zk-desktop = { path = "../../desktop/model", optional = true }
 zk-niri = { path = "../../desktop/niri", optional = true }
 zk-umbriel = { path = "../../desktop/umbriel", optional = true }
 winstate-model = { path = "../../../winstate/model", optional = true }
+winstate-layout-umbriel = { path = "../../../winstate/layout/umbriel", optional = true }
 winstate-query = { path = "../../../winstate/interface/query", optional = true }
+winstate-reactive = { path = "../../../winstate/reactive", optional = true }
 winstate-umbriel = { path = "../../../winstate/backend/umbriel", default-features = false, features = ["reactive"], optional = true }
 winstate-ipc = { path = "../../../winstate/transport/ipc", optional = true }
+umbriel-client = { path = "../../../umbriel-rs/crates/umbriel-client", optional = true }
+umbriel-protocol = { path = "../../../umbriel-rs/crates/umbriel-protocol", optional = true }
 handle-off-unix-rights = { path = "../../../handle-off/handles/unix-rights", optional = true }
 rustix = { version = "1", features = ["net", "process"], optional = true }
 zk-longcat = { path = "../../layout/longcat", optional = true }
@@ -36,7 +40,7 @@ zk-export = { path = "../../inspection/export", optional = true }
 [features]
 default = ["niri", "umbriel", "kitty"]
 niri = ["dep:zk-niri", "dep:niri-ipc", "dep:zk-export", "dep:zk-desktop", "dep:zk-longcat", "dep:kubeless-work-schedule", "dep:futures", "dep:serde_json", "dep:tokio-stream"]
-umbriel = ["dep:zk-umbriel", "dep:zk-desktop", "dep:zk-longcat", "dep:kubeless-work-schedule", "dep:futures", "dep:serde_json", "serde_json/raw_value", "dep:tokio-stream", "dep:winstate-model", "dep:winstate-query", "dep:winstate-umbriel", "dep:winstate-ipc", "dep:handle-off-unix-rights", "dep:rustix", "tokio/net", "tokio/io-util"]
+umbriel = ["dep:zk-umbriel", "dep:zk-desktop", "dep:zk-longcat", "dep:kubeless-work-schedule", "dep:futures", "dep:serde_json", "serde_json/raw_value", "dep:tokio-stream", "dep:winstate-model", "dep:winstate-layout-umbriel", "dep:winstate-query", "dep:winstate-reactive", "dep:winstate-umbriel", "dep:winstate-ipc", "dep:umbriel-client", "dep:umbriel-protocol", "dep:handle-off-unix-rights", "dep:rustix", "tokio/net", "tokio/io-util"]
 kitty = ["dep:zk-kitty", "dep:zk-zoomer", "dep:kitty-rc"]
 export-facet = ["niri", "zk-export/export-facet"]
 

@@ -27,6 +27,7 @@ impl std::fmt::Display for AdmissionError {
 }
 impl std::error::Error for AdmissionError {}
 
+#[derive(Clone)]
 pub(crate) struct Factory {
     pub endpoint: Endpoint,
     pub current: watch::Receiver<Arc<DesktopCapture>>,

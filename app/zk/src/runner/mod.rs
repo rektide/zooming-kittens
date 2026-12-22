@@ -9,6 +9,8 @@ mod output;
 mod stock;
 #[cfg(all(test, feature = "umbriel"))]
 mod stock_tests;
+#[cfg(feature = "umbriel")]
+mod winstate_conditional;
 
 #[cfg(all(test, feature = "niri"))]
 mod tests;
@@ -32,7 +34,6 @@ use zk_longcat::CommandOutcome;
 type Executor = Arc<dyn Fn(Request) -> BoxFuture<'static, Transmission> + Send + Sync>;
 
 pub async fn run(command: LongcatCommand, config: LongcatConfig) -> io::Result<()> {
-    let (owner, observer, executor) = native::subscribe(&command).await?;
     // Native I/O never awaits stdout. A slow/broken diagnostic consumer ends the
     // app rather than accumulating an unbounded backlog or silently losing rows.
     let output = output::Output::stdout()?;
@@ -50,12 +51,27 @@ pub async fn run(command: LongcatCommand, config: LongcatConfig) -> io::Result<(
             io::Error::other(format!("diagnostic delivery failed (bounded queue): {e}"))
         })
     };
+    let stop = async { tokio::signal::ctrl_c().await }.boxed();
+
+    // Direct Winstate M3 conditional route: zero zk_desktop::DesktopCapture shim.
     #[cfg(feature = "umbriel")]
-    let stock = command.backend == crate::commands::longcat::Backend::Umbriel
-        && command.umbriel_control == crate::commands::longcat::UmbrielControl::Stock;
+    if command.backend == crate::commands::longcat::Backend::WinstateUmbriel
+        && command.umbriel_control == crate::commands::longcat::UmbrielControl::Conditional
+    {
+        let result = winstate_conditional::run_standalone(&command, &config, &mut sink, stop).await;
+        let written = output.finish().await;
+        return result.and(written);
+    }
+
+    let (owner, observer, executor) = native::subscribe(&command).await?;
+    #[cfg(feature = "umbriel")]
+    let stock = matches!(
+        command.backend,
+        crate::commands::longcat::Backend::Umbriel
+            | crate::commands::longcat::Backend::WinstateUmbriel
+    ) && command.umbriel_control == crate::commands::longcat::UmbrielControl::Stock;
     #[cfg(not(feature = "umbriel"))]
     let stock = false;
-    let stop = async { tokio::signal::ctrl_c().await }.boxed();
     let result = if stock {
         #[cfg(feature = "umbriel")]
         {

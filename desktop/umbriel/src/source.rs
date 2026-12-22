@@ -2,9 +2,13 @@ use crate::Reducer;
 use std::sync::Arc;
 use tokio::{sync::oneshot, task::JoinHandle, time::Instant};
 use umbriel_client::{Endpoint, SubscriptionOptions};
+use winstate_model::{Epoch as WinstateEpoch, SourceId as WinstateSourceId};
 use winstate_umbriel::{
     model::{ModelError, Selection},
-    reactive::{ReactiveDriverError, StepOutcome, UmbrielReactiveDriver, UmbrielReactiveOptions},
+    reactive::{
+        ReactiveDriverError, StepOutcome, UmbrielReactiveDriver, UmbrielReactiveOptions,
+        UmbrielRefreshHandle,
+    },
 };
 use zk_desktop::*;
 
@@ -32,12 +36,39 @@ pub struct Source {
 /// Clones share a no-queue refresh permit. Dropping Source still shuts native I/O.
 #[derive(Clone)]
 pub struct WindowsRefresh {
-    native: umbriel_client::Subscription,
-    current: tokio::sync::watch::Receiver<std::sync::Arc<DesktopCapture>>,
-    serial: std::sync::Arc<tokio::sync::Semaphore>,
+    inner: WindowsRefreshInner,
 }
+
+#[derive(Clone)]
+enum WindowsRefreshInner {
+    Native {
+        native: umbriel_client::Subscription,
+        current: tokio::sync::watch::Receiver<std::sync::Arc<DesktopCapture>>,
+        serial: std::sync::Arc<tokio::sync::Semaphore>,
+    },
+    Winstate {
+        handle: UmbrielRefreshHandle,
+        coords: tokio::sync::watch::Receiver<(WinstateSourceId, WinstateEpoch, Epoch)>,
+        current: tokio::sync::watch::Receiver<std::sync::Arc<DesktopCapture>>,
+    },
+}
+
 impl WindowsRefresh {
-    /// Timed one-off query through the native stream owner. Tracker installs its
+    pub(crate) fn from_winstate(
+        handle: UmbrielRefreshHandle,
+        coords: tokio::sync::watch::Receiver<(WinstateSourceId, WinstateEpoch, Epoch)>,
+        current: tokio::sync::watch::Receiver<std::sync::Arc<DesktopCapture>>,
+    ) -> Self {
+        Self {
+            inner: WindowsRefreshInner::Winstate {
+                handle,
+                coords,
+                current,
+            },
+        }
+    }
+
+    /// Timed one-off query through the native stream owner. Tracker/Winstate installs its
     /// normalized reply in receive order. Return only after that position (or a
     /// later windows census) is visible; a reply alone never means installation.
     pub async fn refresh(
@@ -45,52 +76,115 @@ impl WindowsRefresh {
         scope: &Scope,
         timeout: std::time::Duration,
     ) -> Result<std::sync::Arc<DesktopCapture>, String> {
-        let _permit = self
-            .serial
-            .try_acquire()
-            .map_err(|_| "windows refresh busy")?;
-        tokio::time::timeout(timeout, async {
-            if self.current.has_changed().is_err()
-                || !self.current.borrow().is_ready()
-                || self.current.borrow().scope != *scope
-            {
-                return Err("windows refresh source unavailable".into());
-            }
-            let reply = self
-                .native
-                .refresh_windows(scope.epoch.0, timeout)
+        match &self.inner {
+            WindowsRefreshInner::Native {
+                native,
+                current,
+                serial,
+            } => {
+                let _permit = serial
+                    .try_acquire()
+                    .map_err(|_| "windows refresh busy")?;
+                tokio::time::timeout(timeout, async {
+                    if current.has_changed().is_err()
+                        || !current.borrow().is_ready()
+                        || current.borrow().scope != *scope
+                    {
+                        return Err("windows refresh source unavailable".into());
+                    }
+                    let reply = native
+                        .refresh_windows(scope.epoch.0, timeout)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    // Remote errors and malformed native payloads remain errors, not a
+                    // successful freshness signal. Tracker independently validates rows.
+                    reply
+                        .decode::<umbriel_protocol::model::Windows>()
+                        .map_err(|e| e.to_string())?;
+                    let position = reply.local_receive_position();
+                    let mut current = current.clone();
+                    loop {
+                        let capture = current.borrow_and_update().clone();
+                        if capture.scope != *scope || !capture.is_ready() {
+                            return Err("windows refresh lost source authority".into());
+                        }
+                        if capture
+                            .windows_status
+                            .stamp
+                            .is_some_and(|stamp| stamp.epoch == scope.epoch && stamp.position >= position)
+                        {
+                            return Ok(capture);
+                        }
+                        current
+                            .changed()
+                            .await
+                            .map_err(|_| "windows refresh source closed")?;
+                    }
+                })
                 .await
-                .map_err(|e| e.to_string())?;
-            // Remote errors and malformed native payloads remain errors, not a
-            // successful freshness signal. Tracker independently validates rows.
-            reply
-                .decode::<umbriel_protocol::model::Windows>()
-                .map_err(|e| e.to_string())?;
-            let position = reply.local_receive_position();
-            let mut current = self.current.clone();
-            loop {
-                let capture = current.borrow_and_update().clone();
-                if capture.scope != *scope || !capture.is_ready() {
-                    return Err("windows refresh lost source authority".into());
-                }
-                if capture
-                    .windows_status
-                    .stamp
-                    .is_some_and(|stamp| stamp.epoch == scope.epoch && stamp.position >= position)
-                {
-                    return Ok(capture);
-                }
-                current
-                    .changed()
-                    .await
-                    .map_err(|_| "windows refresh source closed")?;
+                .map_err(|_| "windows refresh deadline elapsed".to_string())?
             }
-        })
-        .await
-        .map_err(|_| "windows refresh deadline elapsed".to_string())?
+            WindowsRefreshInner::Winstate {
+                handle,
+                coords,
+                current,
+            } => {
+                let (winstate_source, winstate_epoch, mapped_epoch) = *coords.borrow();
+                if mapped_epoch != scope.epoch || scope.epoch.0 == 0 {
+                    return Err("windows refresh source unavailable".to_string());
+                }
+                tokio::time::timeout(timeout, async {
+                    let res = handle
+                        .refresh_windows(winstate_source, winstate_epoch, timeout)
+                        .await
+                        .map_err(|e| match e {
+                            winstate_umbriel::reactive::RefreshError::Busy => {
+                                "windows refresh busy".to_string()
+                            }
+                            other => other.to_string(),
+                        })?;
+                    let mut current = current.clone();
+                    loop {
+                        let capture = current.borrow_and_update().clone();
+                        if capture.scope != *scope || !capture.is_ready() {
+                            return Err("windows refresh lost source authority".into());
+                        }
+                        if capture.windows_status.stamp.is_some_and(|stamp| {
+                            stamp.epoch == scope.epoch && stamp.position >= res.reply_position
+                        }) {
+                            return Ok(capture);
+                        }
+                        current
+                            .changed()
+                            .await
+                            .map_err(|_| "windows refresh source closed")?;
+                    }
+                })
+                .await
+                .map_err(|_| "windows refresh deadline elapsed".to_string())?
+            }
+        }
     }
 }
 impl Source {
+    pub(crate) fn from_parts(
+        stop: oneshot::Sender<()>,
+        task: JoinHandle<()>,
+        edge: Option<crate::edge::Factory>,
+        refresh: Option<WindowsRefresh>,
+    ) -> Self {
+        Self {
+            stop: Some(stop),
+            task: Some(task),
+            edge,
+            refresh,
+        }
+    }
+
+    pub(crate) fn clone_services(&self) -> (Option<crate::edge::Factory>, Option<WindowsRefresh>) {
+        (self.edge.clone(), self.refresh.clone())
+    }
+
     pub fn windows_refresh(&self) -> Option<WindowsRefresh> {
         self.refresh.clone()
     }
@@ -152,9 +246,11 @@ pub async fn subscribe(
         serial: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
     });
     let refresh = Some(WindowsRefresh {
-        native: native.clone(),
-        current: publisher.watch(),
-        serial: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+        inner: WindowsRefreshInner::Native {
+            native: native.clone(),
+            current: publisher.watch(),
+            serial: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+        },
     });
     let (stop, mut stopped) = oneshot::channel();
     let task = tokio::spawn(async move {

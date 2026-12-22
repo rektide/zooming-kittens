@@ -2,7 +2,24 @@ use crate::config::{Config, FocusSizing, LongcatConfig};
 use clap::{Args, ValueEnum};
 use std::{io, path::PathBuf};
 
-pub use super::backend::Backend;
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum Backend {
+    Niri,
+    Umbriel,
+    /// Umbriel observed directly through Winstate M3 (`UmbrielReactiveDriver` + `FollowReader`).
+    WinstateUmbriel,
+}
+
+impl Backend {
+    pub fn require(self) -> io::Result<()> {
+        match self {
+            Self::Niri => crate::require_feature(cfg!(feature = "niri"), "niri"),
+            Self::Umbriel | Self::WinstateUmbriel => {
+                crate::require_feature(cfg!(feature = "umbriel"), "umbriel")
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq, Default)]
 pub enum UmbrielControl {

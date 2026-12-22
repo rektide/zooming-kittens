@@ -1,0 +1,751 @@
+//! Stock Umbriel observation backed directly by Winstate M3
+//! (`UmbrielReactiveDriver` + `FollowReader` + `UmbrielRefreshHandle` + `DesktopView`).
+//!
+//! Zero `umbriel-tracking::Tracker` and zero `kubeless-view-impact`.
+//! Exposes both [`attach_stock`] (for shared-source / Shared Oracle hosts that
+//! already own an [`UmbrielReactiveDriver`]) and [`subscribe_stock`] (for
+//! standalone `zk longcat --backend winstate-umbriel`).
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+use tokio::{
+    sync::{oneshot, watch},
+    task::JoinHandle,
+};
+use umbriel_client::{Endpoint, Reconnect};
+use winstate_model::{
+    BoxKind, CommitDelta, Discontinuity, Epoch as WinstateEpoch, Extent, Health as WinstateHealth,
+    LossKind, SeatId, SourceId as WinstateSourceId,
+};
+use winstate_reactive::{
+    DesktopCut, FollowEnd, FollowItem, FollowReader, ReactiveCollector,
+};
+use winstate_umbriel::{
+    model::{ModelError, Selection},
+    reactive::{
+        NativeFamilyPositions, ReactiveDriverError, StepOutcome, UmbrielReactiveDriver,
+        UmbrielReactiveOptions, UmbrielRefreshHandle,
+    },
+};
+use zk_desktop::*;
+
+use crate::source::{Options, Source, WindowsRefresh};
+
+/// Projects one Winstate [`DesktopCut`] + [`NativeFamilyPositions`] into a
+/// stock [`DesktopCapture`] (windows, workspaces, outputs, scrolling groups,
+/// inferred axis, and stock edge eligibility).
+pub(crate) fn project_cut(
+    source_id: &SourceId,
+    winstate_source: WinstateSourceId,
+    epoch: Epoch,
+    version: ObservationVersion,
+    connected: bool,
+    cut: &DesktopCut,
+    positions: NativeFamilyPositions,
+) -> DesktopCapture {
+    let view = cut.view(winstate_source);
+    let scope = Scope {
+        source: source_id.clone(),
+        epoch,
+    };
+    let mut after = DesktopCapture::empty(scope.clone(), Capabilities::READ_ONLY);
+    after.version = version;
+    after.connected = connected;
+    after.windows_status = map_family_status(view.windows_health(), epoch, positions.windows);
+    after.workspaces_status =
+        map_family_status(view.workspaces_health(), epoch, positions.workspaces);
+    after.outputs_status = Some(map_family_status(
+        view.outputs_health(),
+        epoch,
+        positions.outputs,
+    ));
+
+    // Build per-window scrolling slot lookup from Winstate's raw scrolling inputs.
+    let mut slots_by_window: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    let mut incomplete_workspaces: BTreeSet<String> = BTreeSet::new();
+    if let Some(src_scrolling) = cut.layouts.scrolling.for_source(winstate_source) {
+        for (ws_id, ws_input) in src_scrolling.inputs() {
+            for (win_id, pos) in &ws_input.slots {
+                slots_by_window.insert(win_id.as_str(), (pos.column, pos.row));
+            }
+            if !ws_input.unlocated_tiled.is_empty() {
+                incomplete_workspaces.insert(ws_id.as_str().to_owned());
+            }
+        }
+    }
+
+    let active_window_id = view
+        .seat(&SeatId::from("default"))
+        .and_then(|seat| seat.focused_window.value())
+        .and_then(|opt| opt.as_ref());
+
+    for w in view.windows() {
+        let key = window_key(&scope, w.life.id.as_str());
+        let ws_opt = w
+            .home
+            .value()
+            .and_then(|opt| opt.as_ref())
+            .map(|ws| workspace_key(&scope, ws.as_str()));
+        let scratchpad = w.scratchpad.value().and_then(|opt| opt.as_ref());
+        let flags = w.flags.value();
+        let floating = flags.and_then(|f| f.floating).unwrap_or(false);
+        let placement = if let Some(sp) = scratchpad {
+            Placement::Scratchpad(sp.clone())
+        } else if floating {
+            Placement::Floating
+        } else if ws_opt.is_some() {
+            Placement::Tiled
+        } else {
+            Placement::Unknown
+        };
+        let slot = slots_by_window.get(w.life.id.as_str()).copied();
+        let group = ws_opt.as_ref().zip(slot).map(|(ws, (col, _))| GroupKey {
+            workspace: ws.clone(),
+            position: NativeId::Number(col as u64),
+        });
+
+        let mut target_position = None;
+        let mut content_size = None;
+        if let Some(meas) = w.measurements.value() {
+            for m in meas {
+                match (m.box_kind, &m.extent) {
+                    (BoxKind::Frame, Extent::Point(p)) => {
+                        target_position = Some(Point {
+                            x: p.x.get(),
+                            y: p.y.get(),
+                        });
+                    }
+                    (BoxKind::ClientContent, Extent::Size(s)) => {
+                        content_size = Some(Size {
+                            width: s.w().get(),
+                            height: s.h().get(),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let labels = w.labels.value();
+        let active = active_window_id.is_some_and(|id| *id == w.life.id);
+
+        after.windows.insert(
+            key.clone(),
+            WindowView {
+                key,
+                workspace: ws_opt,
+                group,
+                placement,
+                output: w
+                    .main_output
+                    .value()
+                    .and_then(|opt| opt.as_ref())
+                    .map(|out| OutputKey {
+                        scope: scope.clone(),
+                        name: out.as_str().to_owned(),
+                    }),
+                presentation: Presentation {
+                    title_bar: flags.and_then(|f| f.title_bar),
+                    tabbed: flags.and_then(|f| f.tabbed),
+                    tab_index: flags.and_then(|f| f.tab_index),
+                    tab_hidden: flags.and_then(|f| f.tab_hidden),
+                    fullscreen: flags.and_then(|f| f.fullscreen),
+                    maximized: flags.and_then(|f| f.maximized),
+                    maximized_to_edges: flags.and_then(|f| f.maximized_to_edges),
+                    pinned: flags.and_then(|f| f.pinned),
+                    minimized: flags.and_then(|f| f.minimized),
+                    visible: flags.and_then(|f| f.reported_visible),
+                    parent: w
+                        .parent
+                        .value()
+                        .and_then(|opt| opt.as_ref())
+                        .map(|pid| window_key(&scope, pid.as_str())),
+                    region: w.region.value().and_then(|opt| opt.clone()),
+                },
+                title: labels.and_then(|l| l.title.clone()),
+                app_id: labels.and_then(|l| l.app_id.clone()),
+                pid: labels.and_then(|l| l.pid),
+                active,
+                geometry: Geometry {
+                    content_size,
+                    target_position,
+                    ..Geometry::default()
+                },
+            },
+        );
+    }
+
+    after.active_window = after
+        .windows
+        .values()
+        .find(|w| w.active)
+        .map(|w| w.key.clone());
+
+    for ws in view.workspaces() {
+        let key = workspace_key(&scope, ws.life.id.as_str());
+        after.workspaces.insert(
+            key.clone(),
+            WorkspaceView {
+                key,
+                name: Some(
+                    ws.name
+                        .value()
+                        .and_then(|opt| opt.clone())
+                        .unwrap_or_default(),
+                ),
+                output: ws
+                    .output
+                    .value()
+                    .and_then(|opt| opt.as_ref())
+                    .map(|o| o.as_str().to_owned()),
+                active: ws.active.value().and_then(|o| *o).unwrap_or(false),
+                focused: ws.focused.value().and_then(|o| *o).unwrap_or(false),
+                layout: ws.layout_mode.value().and_then(|o| o.clone()),
+                geometry: None,
+                grouping: Evidence::Unavailable,
+            },
+        );
+    }
+
+    for out in view.outputs() {
+        let key = OutputKey {
+            scope: scope.clone(),
+            name: out.life.id.as_str().to_owned(),
+        };
+        let logical = out.logical_rect.value().and_then(|o| *o);
+        let usable = out.usable_area.value().and_then(|o| *o);
+        after.outputs.insert(
+            key.clone(),
+            OutputView {
+                key,
+                enabled: out.enabled.value().and_then(|o| *o),
+                powered: out.powered.value().and_then(|o| *o),
+                position: logical.map(|r| Point {
+                    x: r.x().get(),
+                    y: r.y().get(),
+                }),
+                logical_size: logical.map(|r| Size {
+                    width: r.size.w().get(),
+                    height: r.size.h().get(),
+                }),
+                usable_area: usable.map(|r| Rect {
+                    origin: Point {
+                        x: r.x().get(),
+                        y: r.y().get(),
+                    },
+                    size: Size {
+                        width: r.size.w().get(),
+                        height: r.size.h().get(),
+                    },
+                }),
+                scale: out.scale.value().and_then(|o| o.map(|s| s.get())),
+                transform: out.transform.value().and_then(|o| o.clone()),
+            },
+        );
+    }
+
+    project_groups(&mut after, &slots_by_window, &incomplete_workspaces);
+    after
+}
+
+fn project_groups(
+    capture: &mut DesktopCapture,
+    slots_by_window: &BTreeMap<&str, (usize, usize)>,
+    incomplete_ws_names: &BTreeSet<String>,
+) {
+    let mut incomplete = BTreeSet::new();
+    for ws in capture.workspaces.keys() {
+        if let NativeId::Text(name) = &ws.native
+            && incomplete_ws_names.contains(name)
+        {
+            incomplete.insert(ws.clone());
+        }
+    }
+
+    let mut groups: BTreeMap<GroupKey, Vec<(usize, WindowKey)>> = BTreeMap::new();
+    for w in capture.windows.values() {
+        if let Some(group) = &w.group
+            && let NativeId::Text(id) = &w.key.native
+            && let Some(&(_, row)) = slots_by_window.get(id.as_str())
+        {
+            groups
+                .entry(group.clone())
+                .or_default()
+                .push((row, w.key.clone()));
+        }
+    }
+
+    for workspace in capture.workspaces.values_mut() {
+        let complete = !incomplete.contains(&workspace.key);
+        if complete
+            && workspace.layout.as_deref() == Some("scrolling")
+            && capture.windows_status.is_current()
+            && capture.workspaces_status.is_current()
+        {
+            workspace.grouping = Evidence::Reported;
+        }
+    }
+
+    for (key, mut rows) in groups {
+        rows.sort();
+        let complete = rows
+            .iter()
+            .enumerate()
+            .all(|(index, (row, _))| *row == index)
+            && !incomplete.contains(&key.workspace);
+        let members: Vec<_> = rows.into_iter().map(|(_, id)| id).collect();
+        let windows: Vec<_> = members.iter().map(|id| &capture.windows[id]).collect();
+        let axis = crate::stock::infer_axis(&windows);
+        let eligible = crate::stock::eligibility(capture, &key, &windows, complete, axis);
+        capture.groups.insert(
+            key.clone(),
+            GroupView {
+                key,
+                members,
+                secondary_axis: axis,
+                membership: if complete {
+                    Evidence::Reported
+                } else {
+                    Evidence::Unavailable
+                },
+                bounds: None,
+                geometry_evidence: if axis.is_some() {
+                    Evidence::Inferred
+                } else {
+                    Evidence::Unavailable
+                },
+                edge_eligibility: eligible,
+            },
+        );
+    }
+
+    capture.capabilities.reported_groups = capture
+        .groups
+        .values()
+        .any(|g| g.membership == Evidence::Reported);
+    capture.capabilities.relative_edge_by_id = capture
+        .groups
+        .values()
+        .any(|g| g.edge_eligibility == EdgeEligibility::Eligible);
+}
+
+fn map_loss_kind(kind: LossKind) -> LossReason {
+    match kind {
+        LossKind::Disconnected | LossKind::Lagged => LossReason::Disconnected,
+        LossKind::DecodeError => LossReason::InvalidSnapshot,
+        LossKind::SourceReplaced => LossReason::EpochChanged,
+        LossKind::ProtocolError | LossKind::Unsupported => {
+            LossReason::Protocol(format!("{kind:?}"))
+        }
+    }
+}
+
+fn map_family_status(
+    health: &WinstateHealth,
+    epoch: Epoch,
+    position: Option<u64>,
+) -> FamilyStatus {
+    let stamp = position.map(|position| FamilyStamp { epoch, position });
+    match health {
+        WinstateHealth::Waiting | WinstateHealth::NotSelected => FamilyStatus {
+            stamp,
+            health: Health::Unseen,
+        },
+        WinstateHealth::Current(_) => FamilyStatus {
+            stamp,
+            health: Health::Current,
+        },
+        WinstateHealth::Stale { cause, .. } => FamilyStatus {
+            stamp,
+            health: Health::Stale(map_loss_kind(cause.kind)),
+        },
+        WinstateHealth::Closed { .. } => FamilyStatus {
+            stamp,
+            health: Health::Stale(LossReason::Shutdown),
+        },
+    }
+}
+
+fn window_key(scope: &Scope, id: &str) -> WindowKey {
+    WindowKey {
+        scope: scope.clone(),
+        native: NativeId::Text(id.to_owned()),
+    }
+}
+
+fn workspace_key(scope: &Scope, id: &str) -> WorkspaceKey {
+    WorkspaceKey {
+        scope: scope.clone(),
+        native: NativeId::Text(id.to_owned()),
+    }
+}
+
+fn dirty_workspace_keys(scope: &Scope, delta: &CommitDelta) -> Vec<WorkspaceKey> {
+    delta
+        .dirty_workspaces
+        .iter()
+        .chain(delta.geometry_dirty_workspaces.iter())
+        .map(|ws| workspace_key(scope, ws.as_str()))
+        .collect()
+}
+
+/// Attaches a stock Feedback consumer view onto an existing shared Winstate
+/// [`ReactiveCollector`] + [`FollowReader`] + [`UmbrielRefreshHandle`].
+///
+/// The caller retains ownership of [`UmbrielReactiveDriver`]; this projection
+/// runs independently on its own `FollowReader` cursor (the direct stepping
+/// stone to a multi-controller Shared Oracle host).
+pub fn attach_stock(
+    _collector: Arc<ReactiveCollector>,
+    mut follow: FollowReader,
+    refresh_handle: UmbrielRefreshHandle,
+    endpoint: Endpoint,
+    source: SourceId,
+    winstate_source: WinstateSourceId,
+    options: Options,
+) -> Result<(Source, Observer), umbriel_client::Error> {
+    if source.backend != Backend::Umbriel
+        || options.observer_capacity == 0
+        || options
+            .observer_capacity
+            .checked_next_power_of_two()
+            .is_none()
+    {
+        return Err(umbriel_client::Error::InvalidOptions(
+            "invalid desktop source/capacity",
+        ));
+    }
+
+    let mut initial = DesktopCapture::empty(
+        Scope {
+            source: source.clone(),
+            epoch: Epoch(0),
+        },
+        Capabilities::READ_ONLY,
+    );
+    initial.outputs_status = Some(FamilyStatus::default());
+    let mut current = Arc::new(initial);
+    let (publisher, observer) = Publisher::new(current.clone(), options.observer_capacity);
+    let edge = Some(crate::edge::Factory {
+        endpoint,
+        current: publisher.watch(),
+        options: options.native.io,
+        serial: Arc::new(tokio::sync::Semaphore::new(1)),
+    });
+    let (coord_tx, coord_rx) =
+        watch::channel((winstate_source, WinstateEpoch::INITIAL, Epoch(0)));
+    let refresh = Some(WindowsRefresh::from_winstate(
+        refresh_handle.clone(),
+        coord_rx,
+        publisher.watch(),
+    ));
+    let (stop, mut stopped) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        let mut active_source = winstate_source;
+        let mut positions = NativeFamilyPositions::default();
+        let mut seen_any_ready = false;
+        let mut epoch_offset: u64 = 1;
+        let reason = loop {
+            let item = tokio::select! {
+                biased;
+                _ = &mut stopped => break LossReason::Shutdown,
+                item = follow.recv() => item,
+            };
+            match item {
+                Some(Ok(FollowItem::Initial(_))) => {}
+                Some(Ok(FollowItem::Receipt(receipt))) => {
+                    let delta = &receipt.delta;
+                    if let Some(disc) = &delta.discontinuity {
+                        match disc {
+                            Discontinuity::Gap { cause } => {
+                                positions = NativeFamilyPositions::default();
+                                let reason = map_loss_kind(cause.kind);
+                                let next_epoch = Epoch(delta.epoch.0.saturating_add(epoch_offset));
+                                let after = make_stale_capture(
+                                    &current,
+                                    &source,
+                                    next_epoch,
+                                    reason.clone(),
+                                );
+                                let _ = coord_tx.send((active_source, delta.epoch, next_epoch));
+                                let mut update = DesktopUpdate::new(
+                                    current.clone(),
+                                    after.clone(),
+                                    Continuity::Discontinuous(reason),
+                                );
+                                update.impact = Impact::between(&update.before, &update.after);
+                                current = after;
+                                publisher.publish(update);
+                            }
+                            Discontinuity::SourceReplaced(replaced) => {
+                                active_source = replaced.new_source;
+                                positions = NativeFamilyPositions::default();
+                                let next_epoch = Epoch(current.scope.epoch.0.saturating_add(1));
+                                epoch_offset = next_epoch.0;
+                                let after = make_stale_capture(
+                                    &current,
+                                    &source,
+                                    next_epoch,
+                                    LossReason::EpochChanged,
+                                );
+                                let _ = coord_tx.send((
+                                    active_source,
+                                    WinstateEpoch::INITIAL,
+                                    next_epoch,
+                                ));
+                                let mut update = DesktopUpdate::new(
+                                    current.clone(),
+                                    after.clone(),
+                                    Continuity::Discontinuous(LossReason::EpochChanged),
+                                );
+                                update.impact = Impact::between(&update.before, &update.after);
+                                current = after;
+                                publisher.publish(update);
+                            }
+                            Discontinuity::Close { .. } => break LossReason::Shutdown,
+                        }
+                        continue;
+                    }
+                    if delta.source != active_source {
+                        continue;
+                    }
+                    // Skip RegisterSource / Tick commits that carry no family changes.
+                    let family_touched = delta.changed.intersects(
+                        winstate_model::ChangeMask::WINDOWS_CATALOG
+                            | winstate_model::ChangeMask::WINDOW_LABELS
+                            | winstate_model::ChangeMask::WINDOW_STATE
+                            | winstate_model::ChangeMask::WINDOW_PLACEMENT
+                            | winstate_model::ChangeMask::WINDOW_GEOMETRY
+                            | winstate_model::ChangeMask::WORKSPACES
+                            | winstate_model::ChangeMask::OUTPUTS
+                            | winstate_model::ChangeMask::FOCUS
+                            | winstate_model::ChangeMask::CONTINUITY,
+                    );
+                    if !family_touched && receipt.native_pos.is_none() {
+                        continue;
+                    }
+
+                    // Update per-family native positions from the receipt/handle.
+                    let latest_pos = refresh_handle.native_positions();
+                    let view = receipt.after.view(active_source);
+                    if let Some(pos) = receipt.native_pos {
+                        if view.windows_attested_at() == delta.seq {
+                            positions.windows = Some(pos);
+                        }
+                        if view.workspaces_attested_at() == delta.seq {
+                            positions.workspaces = Some(pos);
+                        }
+                        if view.outputs_attested_at() == delta.seq {
+                            positions.outputs = Some(pos);
+                        }
+                    } else {
+                        positions = latest_pos;
+                    }
+
+                    let epoch = Epoch(delta.epoch.0.saturating_add(epoch_offset));
+                    let next_version = ObservationVersion(
+                        current
+                            .version
+                            .0
+                            .checked_add(1)
+                            .expect("observation version exhausted"),
+                    );
+                    let after = Arc::new(project_cut(
+                        &source,
+                        active_source,
+                        epoch,
+                        next_version,
+                        true,
+                        &receipt.after,
+                        positions,
+                    ));
+                    let _ = coord_tx.send((active_source, delta.epoch, epoch));
+
+                    let was_invalid = matches!(
+                        after.windows_status.health,
+                        Health::Stale(LossReason::InvalidSnapshot)
+                    ) || matches!(
+                        after.workspaces_status.health,
+                        Health::Stale(LossReason::InvalidSnapshot)
+                    ) || after.outputs_status.as_ref().is_some_and(|s| {
+                        matches!(s.health, Health::Stale(LossReason::InvalidSnapshot))
+                    });
+
+                    let continuity = if was_invalid {
+                        Continuity::Discontinuous(LossReason::InvalidSnapshot)
+                    } else if !seen_any_ready && current.scope.epoch.0 == 0 {
+                        Continuity::Initial
+                    } else if current.scope.epoch != after.scope.epoch {
+                        Continuity::Discontinuous(LossReason::EpochChanged)
+                    } else {
+                        Continuity::Continuous
+                    };
+                    if after.is_ready() {
+                        seen_any_ready = true;
+                    }
+                    let mut update = DesktopUpdate::new(current.clone(), after.clone(), continuity);
+                    update
+                        .impact
+                        .workspaces
+                        .extend(dirty_workspace_keys(&after.scope, delta));
+                    current = after;
+                    publisher.publish(update);
+                }
+                Some(Err(FollowEnd::Lagged { .. })) => break LossReason::ObserverLag,
+                Some(Err(FollowEnd::Closed)) | None => break LossReason::Shutdown,
+                Some(Err(FollowEnd::SourceLost { cause, .. })) => break map_loss_kind(cause.kind),
+            }
+        };
+        let after = make_stale_capture(&current, &source, current.scope.epoch, reason.clone());
+        let mut update = DesktopUpdate::new(
+            current,
+            after,
+            Continuity::Discontinuous(reason),
+        );
+        update.impact = Impact::between(&update.before, &update.after);
+        publisher.publish(update);
+    });
+
+    Ok((
+        Source::from_parts(stop, task, edge, refresh),
+        observer,
+    ))
+}
+
+fn make_stale_capture(
+    current: &DesktopCapture,
+    source: &SourceId,
+    epoch: Epoch,
+    reason: LossReason,
+) -> Arc<DesktopCapture> {
+    let mut after = current.clone();
+    after.scope = Scope {
+        source: source.clone(),
+        epoch,
+    };
+    after.version.0 += 1;
+    after.connected = false;
+    after.windows_status.stale(reason.clone());
+    after.workspaces_status.stale(reason.clone());
+    if let Some(out) = after.outputs_status.as_mut() {
+        out.stale(reason);
+    }
+    Arc::new(after)
+}
+
+/// Standalone stock Umbriel subscription backed end-to-end by Winstate's
+/// [`UmbrielReactiveDriver`] (`Selection::desktop()`) + [`UmbrielRefreshHandle`].
+///
+/// Honors `options.native.reconnect` (`Reconnect::Never` or `Reconnect::Retry`)
+/// cleanly on transport `Gap` while keeping the `FollowReader` projection
+/// decoupled from socket ownership.
+pub async fn subscribe_stock(
+    endpoint: Endpoint,
+    source: SourceId,
+    options: Options,
+) -> Result<(Source, Observer), umbriel_client::Error> {
+    if source.backend != Backend::Umbriel
+        || options.observer_capacity == 0
+        || options
+            .observer_capacity
+            .checked_next_power_of_two()
+            .is_none()
+    {
+        return Err(umbriel_client::Error::InvalidOptions(
+            "invalid desktop source/capacity",
+        ));
+    }
+
+    let reconnect_policy = options.native.reconnect.clone();
+    let mut driver = UmbrielReactiveDriver::connect(
+        endpoint.clone(),
+        UmbrielReactiveOptions {
+            selection: Selection::desktop(),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(|err| match err {
+        ReactiveDriverError::LayoutStateUnsupported(msg) => umbriel_client::Error::Remote(msg),
+        ReactiveDriverError::Client(err) => err,
+        ReactiveDriverError::Model(ModelError::Client(err)) => err,
+        ReactiveDriverError::Model(ModelError::Io(err)) => umbriel_client::Error::Connect(err),
+        other => umbriel_client::Error::Remote(other.to_string()),
+    })?;
+
+    let collector = driver.collector().clone();
+    let follow = driver.follow();
+    let refresh_handle = driver.refresh_handle();
+    let winstate_source = driver.source_id();
+
+    let (attached_source, observer) = attach_stock(
+        collector,
+        follow,
+        refresh_handle,
+        endpoint,
+        source,
+        winstate_source,
+        options,
+    )?;
+
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+    let driver_task: JoinHandle<()> = tokio::spawn(async move {
+        let mut attempts = 0usize;
+        loop {
+            if !driver.is_connected() {
+                match &reconnect_policy {
+                    Reconnect::Never => break,
+                    Reconnect::Retry { delay, max_attempts } => {
+                        if attempts >= *max_attempts {
+                            break;
+                        }
+                        attempts += 1;
+                        tokio::select! {
+                            biased;
+                            _ = &mut stop_rx => break,
+                            _ = tokio::time::sleep(*delay) => {}
+                        }
+                    }
+                }
+            }
+            tokio::select! {
+                biased;
+                _ = &mut stop_rx => break,
+                step = driver.step() => {
+                    match step {
+                        Ok(StepOutcome::Observed { .. } | StepOutcome::Ignored | StepOutcome::FamilyRejected { .. }) => {}
+                        Ok(StepOutcome::ReconnectedSameInstance { .. } | StepOutcome::ReplacedSource(_)) => {
+                            attempts = 0;
+                        }
+                        Ok(StepOutcome::Gap(_)) => {
+                            if matches!(reconnect_policy, Reconnect::Never) {
+                                break;
+                            }
+                        }
+                        Err(ReactiveDriverError::Client(_)) if !driver.is_connected() => {
+                            // Failed reconnect attempt; retry loop handles max_attempts + delay.
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+        let _ = driver.close().await;
+    });
+
+    // Combine shutdown of both driver_task and attached projection task cleanly.
+    let (combined_stop, mut combined_stopped) = oneshot::channel::<()>();
+    let (edge, refresh) = attached_source.clone_services();
+    let combined_task = tokio::spawn(async move {
+        let _ = (&mut combined_stopped).await;
+        let _ = stop_tx.send(());
+        let _ = driver_task.await;
+        let _ = attached_source.shutdown().await;
+    });
+
+    Ok((
+        Source::from_parts(combined_stop, combined_task, edge, refresh),
+        observer,
+    ))
+}

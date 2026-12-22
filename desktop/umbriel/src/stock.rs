@@ -83,7 +83,7 @@ pub(crate) fn project_groups(
         .any(|g| g.edge_eligibility == EdgeEligibility::Eligible);
 }
 
-fn eligibility(
+pub(crate) fn eligibility(
     c: &DesktopCapture,
     key: &GroupKey,
     windows: &[&WindowView],

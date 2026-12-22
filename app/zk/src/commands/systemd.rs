@@ -98,6 +98,10 @@ fn render_service(
             crate::require_feature(cfg!(feature = "umbriel"), "umbriel")?;
             ("umbriel", "umbriel.service", "umbriel-session.target")
         }
+        Backend::WinstateUmbriel => {
+            crate::require_feature(cfg!(feature = "umbriel"), "umbriel")?;
+            ("winstate-umbriel", "umbriel.service", "umbriel-session.target")
+        }
     };
     longcat.compose(LongcatConfig::default())?;
     let mut args = vec![
