@@ -9,7 +9,7 @@ date: 2026-11-26
 updated: { at: 2026-12-22, by: "model:openai/gpt-6.3-astra" }
 sources:
   - resource: "opencode://ses_d60e56530ffeQj6QarrPXGH7ch"
-    title: Connect the shared-source proposal to the M3 migration review and next architectural decisions
+    title: Connect the M3 migration review to the resident service decision and measured IPC alternatives
   - resource: "opencode://ses_de8d5392fffeAq1N9nBVfnWGtH"
     title: Reviewed the design and mapped the requested remote Longcat deployment onto hosted execution
   - resource: sketch0.gpt62a.md
@@ -21,6 +21,8 @@ sources:
 # Shared Oracle
 
 For the current Winstate remake, start with [what ZK should ask of Winstate](winstate-road0.gpt63a.md). The [Phase 1 review and Phase 2 failure cases](phase1-review0.gpt63a.md) show what worked on isolated Umbriel instances and where a controller can still act on obsolete information. In particular, the final check must see the source's installed state even when a local projection is behind.
+
+For the long-term home of the service, [what would a Winstate resident earn beyond fan-out?](resident0.gpt63a.md) compares a raw relay, a binary translator and serving narrower questions. It proposes a Winstate-owned read service that ZK can embed, and includes a [runnable Unix socket probe](resident-probe0.gpt63a.rs).
 
 ## Deployment proposal
 
