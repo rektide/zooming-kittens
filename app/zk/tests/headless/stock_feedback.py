@@ -124,8 +124,9 @@ class Run:
         self.error = (RUNTIME / (name + ".stderr")).open("w+")
         env = {k: v for k, v in os.environ.items() if not k.startswith("ZK_")}
         env["XDG_CONFIG_HOME"] = str(RUNTIME / "zk-config")
+        backend = os.environ.get("ZK_LONGCAT_BACKEND", "umbriel")
         self.process = subprocess.Popen([
-            os.environ["ZK_TEST_BIN"], "longcat", "--backend", "umbriel",
+            os.environ["ZK_TEST_BIN"], "longcat", "--backend", backend,
             "--socket", str(endpoint), "--minimum-height", "60", "--minimum-width", "60",
             "--resize-debounce-ms", str(debounce),
             "--convergence-timeout-ms", str(timeout), "--shutdown-timeout-ms", "5000",
@@ -304,9 +305,9 @@ def basic():
             settle()
     # Native fixture setup only: heterogeneous rows, nonzero outer gaps.
     full_envelope = invariants(ids)
+    action("window-set-secondary-extent", "0.40", "--window", ids[0])
     action("window-modify-height-up", "-0.04", "--window", ids[0])
     action("window-modify-height-down", "-0.06", "--window", ids[-1])
-    action("window-set-secondary-extent", "0.40", "--window", ids[0])
     settle()
     focus(anchor)
     baseline = extents(ids)
@@ -703,24 +704,25 @@ def sticky():
         assert len({w["column"] for w in group(ids)}) == 1, group(ids)
         return ids
 
-    action("workspace-switch", 1)
+    action("workspace-switch", "--index", 1)
     a = pair("sticky-a")
     anchor = spawn("zk-stock-sticky-anchor")
-    action("workspace-switch", 2)
+    action("workspace-switch", "--index", 2)
     b = pair("sticky-b")
     action("window-modify-height-down", "0.08", "--window", group(b)[0]["id"])
     settle()
     assert group(a)[0]["column"] == group(b)[0]["column"]
     a_before, b_before = extents(a), extents(b)
     assert a_before != b_before, (a_before, b_before)
-    action("workspace-switch", 1)
+    action("workspace-switch", "--index", 1)
     a0, a1 = [w["id"] for w in group(a)]
     focus(a0)
     run = Run("sticky", debounce=80, sizing=())
     run.await_row(lambda r: r.get("focus_sizing") == "sticky-columns"
                   and r["counters"]["acquisitions"] >= 1)
     for command in (lambda: focus(anchor), lambda: focus(a0),
-                    lambda: action("workspace-switch", 2), lambda: action("workspace-switch", 1)):
+                    lambda: action("workspace-switch", "--index", 2),
+                    lambda: action("workspace-switch", "--index", 1)):
         command()
         settle()
         time.sleep(.2)

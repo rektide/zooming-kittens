@@ -25,8 +25,8 @@ def call(request):
         reply = json.loads(s.makefile('rb').readline())
         assert 'ok' in reply, reply
         return reply['ok']
-def action(value):
-    call({'cmd':'msg','arg':value})
+def action(*args):
+    subprocess.run([os.environ['UMBRIEL'],'msg',*args],check=True,stdout=subprocess.DEVNULL)
 def settle():
     subprocess.run([os.environ['UMBRIEL'],'settle'],check=True,stdout=subprocess.DEVNULL)
 def layout():
@@ -48,7 +48,8 @@ for i in range(3):
 def start():
     env = {k:v for k,v in os.environ.items() if not k.startswith('ZK_')}
     env['XDG_CONFIG_HOME'] = os.path.join(os.environ['UMBRIEL_RUNTIME_DIR'],'zk-config')
-    process = subprocess.Popen([os.environ['ZK_TEST_BIN'],'longcat','--backend','umbriel','--umbriel-control','conditional','--socket',socket_path,
+    backend = os.environ.get('ZK_LONGCAT_BACKEND', 'umbriel')
+    process = subprocess.Popen([os.environ['ZK_TEST_BIN'],'longcat','--backend',backend,'--umbriel-control','conditional','--socket',socket_path,
                                '--minimum-height','50','--active-height-proportion','0.7','--other-height-proportion','0.3',
                                '--convergence-timeout-ms','3000','--shutdown-timeout-ms','4000'],
                               env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
@@ -107,7 +108,7 @@ assert emphasized['top_gap']==baseline['top_gap'] and emphasized['bottom_gap']==
 effect=settled['groups'][0]['requested_effect']
 assert effect['commands']==[] and effect['group_command']=='Handled', effect
 other=next(m['id'] for m in baseline['basis']['members'] if m['id']!=active)
-action('window-focus:'+other)
+action('window-focus',other)
 wait_phase(run,'Settled',other)
 seen=stop(run)
 settle()
@@ -129,5 +130,5 @@ wait_phase(run,'Lost')
 seen=stop(run)
 assert group()['basis']['weights']==manual['accepted']['basis']['weights']
 assert len([r for r in seen if r.get('type')=='longcat-group-command'])==1, seen
-print('ZK + native Umbriel: emphasis, focus switch, exact raw-weight restore, group receipts and external-edit revocation passed')
+print(f'ZK ({os.environ.get("ZK_LONGCAT_BACKEND", "umbriel")}) + native Umbriel: emphasis, focus switch, exact raw-weight restore, group receipts and external-edit revocation passed')
 PY

@@ -52,10 +52,11 @@ def stop(p):
         p.wait()
 
 with ExitStack() as cleanup:
-    for name, output, target in [('OTHER', 'HEADLESS-2', '1'), ('OTHER-B', 'HEADLESS-2', '2'),
-                                 ('OTHER-C', 'HEADLESS-2', '3'),
-                                 *((name, 'HEADLESS-1', name) for name in ['ALPHA', 'BETA', 'GAMMA'])]:
-        ctl('msg', 'workspace-switch', target, '--output', output)
+    for name, switch_args in [('OTHER', ('--index', '1', '--output', 'HEADLESS-2')),
+                              ('OTHER-B', ('--index', '2', '--output', 'HEADLESS-2')),
+                              ('OTHER-C', ('--index', '3', '--output', 'HEADLESS-2')),
+                              *((name, (name,)) for name in ['ALPHA', 'BETA', 'GAMMA'])]:
+        ctl('msg', 'workspace-switch', *switch_args)
         for role in ([name, 'BETA-second', 'BETA-float'] if name == 'BETA' else [name]):
             p = sp.Popen([os.environ['UMBRIEL_UNMAP_CLIENT'], role, '240', '160'],
                          env=dict(os.environ, APP_ID='zk.rows.' + role, FOLLOW_CONFIGURES='1'))
@@ -92,7 +93,7 @@ with ExitStack() as cleanup:
         assert [r['id'] for r in observed if r['focused']] == [ids[focused]], observed
         assert locations() == membership
 
-    gamma = 'u:' + ids['GAMMA'].rsplit(':', 1)[1]
+    gamma = 'u:' + ids['GAMMA'].rsplit(':', 1)[-1]
     assert zk('3', '4', '-n', '-2', '--dry-run')['status'] == 'preview'
     check(home, 'GAMMA')
     assert zk('move', gamma, '2', '-n', '-2')['status'] == 'boundary'
