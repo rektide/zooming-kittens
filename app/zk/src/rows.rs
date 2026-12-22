@@ -43,8 +43,8 @@ enum Operation {
 
 #[derive(Debug, Args)]
 struct MoveArgs {
-    /// One-based row number or `u:ID` on the preferred output; `u:DP-3:16` for an exact Umbriel ID.
-    /// Omit rows to move the focused workspace.
+    /// One-based row number, `u:ID` (exact ID across outputs or `:suffix` on the preferred output),
+    /// or `id:ID` (unambiguous exact workspace ID). Omit rows to move the focused workspace.
     #[arg(value_name = "ROW")]
     selectors: Vec<Selector>,
     /// Signed slots: negative moves up; positive moves down, stopping at the bottom (default: 1).
@@ -58,24 +58,30 @@ struct MoveArgs {
 #[derive(Clone, Debug)]
 enum Selector {
     Ordinal(NonZeroUsize),
-    UmbrielSuffix(String),
-    UmbrielId(String),
+    ExactId(String),
+    Umbriel(String),
 }
 
 impl FromStr for Selector {
     type Err = &'static str;
 
     fn from_str(arg: &str) -> Result<Self, Self::Err> {
-        if let Some(id) = arg.strip_prefix("u:") {
-            match id.rsplit_once(':') {
-                Some((prefix, suffix)) if !prefix.is_empty() && !suffix.is_empty() => Ok(Self::UmbrielId(id.into())),
-                None if !id.is_empty() => Ok(Self::UmbrielSuffix(id.into())),
-                _ => Err("expected an Umbriel ID such as u:16 or u:DP-3:16"),
+        if let Some(id) = arg.strip_prefix("id:") {
+            if !id.is_empty() {
+                Ok(Self::ExactId(id.into()))
+            } else {
+                Err("expected an exact workspace ID after id:")
+            }
+        } else if let Some(id) = arg.strip_prefix("u:") {
+            if !id.is_empty() {
+                Ok(Self::Umbriel(id.into()))
+            } else {
+                Err("expected an Umbriel ID such as u:ws-1, u:16, or u:DP-3:16")
             }
         } else if arg.bytes().all(|b| b.is_ascii_digit()) {
             arg.parse().map(Self::Ordinal).map_err(|_| "row numbers must be positive, one-based integers")
         } else {
-            Err("expected a one-based row number or an Umbriel ID prefixed with u:")
+            Err("expected a one-based row number, an Umbriel ID prefixed with u:, or an exact ID prefixed with id:")
         }
     }
 }
@@ -84,8 +90,8 @@ impl Selector {
     fn to_query(&self) -> RowSelector {
         match self {
             Self::Ordinal(n) => RowSelector::Ordinal(n.get()),
-            Self::UmbrielSuffix(s) => RowSelector::UmbrielSuffix(s.clone()),
-            Self::UmbrielId(id) => RowSelector::WorkspaceId(WorkspaceId::from(id.as_str())),
+            Self::ExactId(id) => RowSelector::WorkspaceId(WorkspaceId::from(id.as_str())),
+            Self::Umbriel(token) => RowSelector::UmbrielIdOrSuffix(token.clone()),
         }
     }
 }
@@ -152,8 +158,21 @@ fn map_plan_error(basis: &RowsSnapshot, selectors: &[Selector], err: RowsError) 
             io::Error::other(format!("duplicate workspace ID {:?} in selection", id.as_str()))
         }
         RowsError::AmbiguousSuffix { suffix, output } => io::Error::other(format!(
-            "ambiguous workspace ID suffix {suffix:?} on {:?}; use u:<full-id>",
+            "ambiguous workspace ID suffix {suffix:?} on {:?}; use id:<exact-id> or u:<full-id>",
             output.as_str()
+        )),
+        RowsError::ConflictingSelector {
+            token,
+            exact_id,
+            suffix_id,
+            output,
+        } => io::Error::other(format!(
+            "conflicting workspace selector {token:?}: matches exact ID {:?} and suffix on {:?} ({:?}); use id:{} or id:{}",
+            exact_id.as_str(),
+            output.as_str(),
+            suffix_id.as_str(),
+            exact_id.as_str(),
+            suffix_id.as_str(),
         )),
         RowsError::UnknownSelector => {
             let pref = basis
@@ -170,21 +189,32 @@ fn map_plan_error(basis: &RowsSnapshot, selectors: &[Selector], err: RowsError) 
                             return io::Error::other(format!("no row {index} on {output:?}; see `zk rows list`"));
                         }
                     }
-                    Selector::UmbrielId(id) => {
+                    Selector::ExactId(id) => {
                         if !basis.rows.iter().any(|r| r.id.as_str() == id) {
                             return io::Error::other(format!("unknown Umbriel workspace ID {id:?}; see `zk rows list`"));
                         }
                     }
-                    Selector::UmbrielSuffix(suffix) => {
-                        if let Some(output) = pref
-                            && !basis.rows.iter().any(|r| {
-                                r.output.as_str() == output
-                                    && r.id.as_str().rsplit_once(':').map_or(r.id.as_str(), |(_, s)| s) == suffix
-                            })
-                        {
-                            return io::Error::other(format!(
-                                "unknown Umbriel workspace ID suffix {suffix:?} on {output:?}; see `zk rows list`"
-                            ));
+                    Selector::Umbriel(token) => {
+                        let exact_exists = basis.rows.iter().any(|r| r.id.as_str() == token);
+                        if !exact_exists {
+                            if token.contains(':') {
+                                return io::Error::other(format!(
+                                    "unknown Umbriel workspace ID {token:?}; see `zk rows list`"
+                                ));
+                            }
+                            if let Some(output) = pref
+                                && !basis.rows.iter().any(|r| {
+                                    r.output.as_str() == output
+                                        && r.id
+                                            .as_str()
+                                            .rsplit_once(':')
+                                            .is_some_and(|(_, s)| s == token)
+                                })
+                            {
+                                return io::Error::other(format!(
+                                    "unknown Umbriel workspace ID suffix {token:?} on {output:?} (and no exact ID match); see `zk rows list`"
+                                ));
+                            }
                         }
                     }
                 }

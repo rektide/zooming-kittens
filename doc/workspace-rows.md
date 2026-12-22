@@ -13,6 +13,8 @@ sources:
     title: Planner, workspace-only read and checked execution
   - resource: /app/zk/tests/headless/umbriel_rows.sh
     title: Isolated two-output native acceptance
+  - resource: "agy://0289f6c5-d2d2-4000-87f2-2da0d5fbb8fe"
+    title: "Document exact-ID-first u: selection across outputs and unambiguous id: spelling (R1)"
 ---
 
 # Whole-workspace row reordering
@@ -27,8 +29,9 @@ zk rows list
 zk rows -n -2                         # focused workspace, two slots up
 zk rows 4 5 -n 2 --dry-run             # fourth and fifth rows, two slots down
 zk rows 3 -n 12 --dry-run             # move down up to 12 slots, stopping at the bottom
-zk rows u:16 -n -2 --dry-run          # native ID suffix 16 on the preferred monitor
-zk rows u:DP-3:16 -n -2 --dry-run     # exact native ID, regardless of preferred monitor
+zk rows u:16 -n -2 --dry-run          # exact native ID, or :16 suffix on the preferred monitor
+zk rows u:ws-1 -n 12 --dry-run        # exact colonless native ID, regardless of preferred monitor
+zk rows id:DP-3:16 -n -2 --dry-run    # unambiguous exact native ID (no suffix fallback)
 ```
 
 `move` is optional when you give row selectors, `-n`, or `--dry-run`.
@@ -41,8 +44,9 @@ Select a workspace using either field shown by `zk rows list`:
 | Selector | Meaning |
 | --- | --- |
 | `4` | Fourth row (`index: 4`) on the preferred monitor, counting from 1. |
-| `u:16` | Native workspace ID ending in `:16` on the preferred monitor. |
-| `u:DP-3:16` | Exact native `id`, even if the workspace is now on a different monitor. |
+| `u:ws-1` / `u:DP-3:16` | Exact native `id` across all outputs (regardless of punctuation or preferred monitor). |
+| `u:16` | Exact native `id` if present; otherwise native ID ending in `:16` on the preferred monitor. Conflicting exact-ID and suffix matches are rejected. |
+| `id:<exact-id>` | Unambiguous exact native `id` across all outputs, independent of punctuation and never falling back to a suffix. |
 
 Bare numbers now mean row positions, **not native ID suffixes**. The preferred
 monitor is normally the one under the pointer and is chosen once at invocation.

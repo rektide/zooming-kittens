@@ -112,6 +112,7 @@ with ExitStack() as cleanup:
     target = 'u:' + other[0]
     moves = [{'id': other[0], 'output': 'HEADLESS-2', 'from': 1, 'to': 3}]
     assert zk(target, '-n', '12', '--dry-run') == {'status': 'preview', 'moves': moves}
+    assert zk('id:' + other[0], '-n', '12', '--dry-run') == {'status': 'preview', 'moves': moves}
     check(home_after, 'GAMMA')
     assert zk(target, '-n', '12') == {'status': 'moved', 'moves': moves}
     ctl('settle')

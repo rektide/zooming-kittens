@@ -248,6 +248,55 @@ async fn ordinals_and_explicit_ids_resolve_independently_on_the_preferred_output
 }
 
 #[tokio::test]
+async fn colonless_exact_ids_select_across_outputs_and_refuse_suffix_conflicts() {
+    // Current Umbriel generates session-wide `ws-N` IDs without colons.
+    let modern = |focus| {
+        let (request, mut reply) = read("ws-2 ws-3 ws-4", focus);
+        let rows = reply.as_mut().unwrap()["ok"].as_array_mut().unwrap();
+        rows[0]["id"] = json!("ws-1");
+        rows[0]["focused"] = json!(focus == "ws-1");
+        let mut second = rows[0].clone();
+        second["id"] = json!("ws-5");
+        second["index"] = json!(2);
+        second["active"] = json!(false);
+        second["focused"] = json!(false);
+        rows.push(second);
+        (request, reply)
+    };
+    let expected = json!({"status":"preview", "moves":[{"id":"ws-1", "output":"DP-2", "from":1, "to":2}]});
+    // With DP-1 focused, `u:ws-1` and `id:ws-1` both select `ws-1` on DP-2.
+    assert_eq!(success(run(&["u:ws-1", "--dry-run"], vec![modern("ws-2")]).await), expected);
+    assert_eq!(success(run(&["id:ws-1", "--dry-run"], vec![modern("ws-2")]).await), expected);
+    // Even with no preferred output, both exact forms resolve across the catalog.
+    assert_eq!(success(run(&["u:ws-1", "--dry-run"], vec![modern("")]).await), expected);
+    assert_eq!(success(run(&["id:ws-1", "--dry-run"], vec![modern("")]).await), expected);
+
+    // Conflict: DP-1 (preferred) has `DP-1:ws-1` and DP-2 has exact `ws-1`.
+    let conflict = || {
+        let (request, mut reply) = read("DP-1:ws-1 DP-1:ws-2", "DP-1:ws-1");
+        let rows = reply.as_mut().unwrap()["ok"].as_array_mut().unwrap();
+        rows[0]["id"] = json!("ws-1");
+        let mut second = rows[0].clone();
+        second["id"] = json!("ws-9");
+        second["index"] = json!(2);
+        second["active"] = json!(false);
+        second["focused"] = json!(false);
+        rows.push(second);
+        (request, reply)
+    };
+    error(run(&["u:ws-1", "--dry-run"], vec![conflict()]).await, "conflicting workspace selector");
+    assert_eq!(
+        success(run(&["id:ws-1", "--dry-run"], vec![conflict()]).await),
+        json!({"status":"preview", "moves":[{"id":"ws-1", "output":"DP-2", "from":1, "to":2}]})
+    );
+    assert_eq!(
+        success(run(&["id:DP-1:ws-1", "--dry-run"], vec![conflict()]).await),
+        json!({"status":"preview", "moves":[{"id":"DP-1:ws-1", "output":"DP-1", "from":1, "to":2}]})
+    );
+    error(run(&["id:"], vec![]).await, "expected an exact workspace ID");
+}
+
+#[tokio::test]
 async fn zero_is_invalid_and_focus_loss_mid_distance_stops_after_the_verified_swap() {
     error(run(&["move", "-n", "0"], vec![]).await, "invalid value '0'");
     let result = run(
