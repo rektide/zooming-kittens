@@ -227,7 +227,7 @@ pub async fn place(cmd: PlaceCommand) -> io::Result<()> {
                 }
                 if after != p {
                     return Err(io::Error::other(
-                        "focus, layout or window lifetime changed unexpectedly",
+                        "focus, layout, window or workspace lifetime changed unexpectedly",
                     ));
                 }
                 sleep(Duration::from_millis(20)).await; // Re-read only; never resend a step.

@@ -237,3 +237,357 @@ fn one_subscription_serves_multiple_queries_and_never_serves_last_good_as_curren
         std::io::ErrorKind::WouldBlock
     );
 }
+
+#[test]
+fn post_ack_unlocated_tiled_member_fails_verification_without_second_action_in_both_modes() {
+    let source = window("source", 1, true);
+    let anchor = window("anchor", 0, false);
+    let mut source_after = window("source", 0, true);
+    source_after["row"] = json!(1);
+    source_after["y"] = json!(300);
+    let mut unlocated = window("unlocated", 0, false);
+    unlocated["column"] = json!(-1);
+    unlocated["row"] = json!(-1);
+
+    let before = json!([source, anchor]);
+    let after_with_unlocated = json!([anchor, source_after, unlocated]);
+
+    // 1. `--oneshot` mode: ack once, fail verification, send no second action.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = listener(dir.path());
+        let mut client = ChildGuard(
+            cmd(dir.path(), "place")
+                .args(["--oneshot", "anchor"])
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        for (q, value) in [
+            ("workspaces", workspace()),
+            ("windows", before.clone()),
+            ("windows", before.clone()),
+            ("focused-window", source.clone()),
+        ] {
+            writeln!(request(&sock, json!({"cmd":q})), "{}", json!({"ok":value})).unwrap();
+        }
+        writeln!(
+            request(&sock, json!({"cmd":"action", "action":"window-consume-left"})),
+            "{}",
+            json!({"ok":null})
+        )
+        .unwrap();
+        for (q, value) in [
+            ("workspaces", workspace()),
+            ("windows", after_with_unlocated.clone()),
+        ] {
+            writeln!(request(&sock, json!({"cmd":q})), "{}", json!({"ok":value})).unwrap();
+        }
+        assert!(!client.0.wait().unwrap().success());
+        let message = std::io::read_to_string(client.0.stderr.take().unwrap()).unwrap();
+        assert!(
+            message.contains("acknowledged but not verified"),
+            "expected verification failure, got: {message}"
+        );
+        assert!(
+            message.contains("incomplete destination strip"),
+            "expected incomplete strip reason, got: {message}"
+        );
+        assert_eq!(
+            sock.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    // 2. Resident `oracle` mode (also exercising quiet Windows-first baseline startup):
+    //    ack once, fail verification, send no second action.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sock = listener(dir.path());
+        let _daemon = ChildGuard(cmd(dir.path(), "oracle").spawn().unwrap());
+        let mut watch = request(
+            &sock,
+            json!({"cmd":"subscribe", "events":["windows","workspaces"]}),
+        );
+        until(|| dir.path().join("zk-oracle.sock").exists());
+        for (family, data) in [("windows", before.clone()), ("workspaces", workspace())] {
+            writeln!(watch, "{}", json!({"event":family,"data":data})).unwrap();
+        }
+        until(|| {
+            cmd(dir.path(), "place")
+                .args(["--dry-run", "anchor"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        });
+
+        let mut client = ChildGuard(
+            cmd(dir.path(), "place")
+                .args(["anchor"])
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        for (q, value) in [
+            ("windows", before.clone()),
+            ("focused-window", source.clone()),
+        ] {
+            writeln!(request(&sock, json!({"cmd":q})), "{}", json!({"ok":value})).unwrap();
+        }
+        writeln!(
+            request(&sock, json!({"cmd":"action", "action":"window-consume-left"})),
+            "{}",
+            json!({"ok":null})
+        )
+        .unwrap();
+        writeln!(
+            watch,
+            "{}",
+            json!({"event":"windows","data":after_with_unlocated})
+        )
+        .unwrap();
+
+        assert!(!client.0.wait().unwrap().success());
+        let message = std::io::read_to_string(client.0.stderr.take().unwrap()).unwrap();
+        assert!(
+            message.contains("acknowledged but not verified"),
+            "expected verification failure, got: {message}"
+        );
+        assert!(
+            message.contains("incomplete destination strip"),
+            "expected incomplete strip reason, got: {message}"
+        );
+        assert_eq!(
+            sock.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}
+
+#[test]
+fn omitted_layout_contradicted_float_and_tab_hidden_are_refused_before_any_action() {
+    let source = window("source", 1, true);
+    let anchor = window("anchor", 0, false);
+
+    // 1. Omitted `layout` field on workspace -> refused before any precheck or action.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = listener(dir.path());
+        let mut client = ChildGuard(
+            cmd(dir.path(), "place")
+                .args(["--oneshot", "anchor"])
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut ws_no_layout = workspace();
+        ws_no_layout[0].as_object_mut().unwrap().remove("layout");
+        for (q, value) in [
+            ("workspaces", ws_no_layout),
+            ("windows", json!([source, anchor])),
+        ] {
+            writeln!(request(&sock, json!({"cmd":q})), "{}", json!({"ok":value})).unwrap();
+        }
+        assert!(!client.0.wait().unwrap().success());
+        let message = std::io::read_to_string(client.0.stderr.take().unwrap()).unwrap();
+        assert!(
+            message.contains("layout mode is unreported"),
+            "expected missing layout mode refusal, got: {message}"
+        );
+        assert_eq!(
+            sock.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    // 2. Floating source reporting positive slot `(0, 0)` -> refused in preview / before any action.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = listener(dir.path());
+        let mut client = ChildGuard(
+            cmd(dir.path(), "place")
+                .args(["--oneshot", "--dry-run", "anchor"])
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut bad_float = window("source", 0, true);
+        bad_float["floating"] = json!(true);
+        for (q, value) in [
+            ("workspaces", workspace()),
+            ("windows", json!([bad_float, anchor])),
+        ] {
+            writeln!(request(&sock, json!({"cmd":q})), "{}", json!({"ok":value})).unwrap();
+        }
+        assert!(!client.0.wait().unwrap().success());
+        let message = std::io::read_to_string(client.0.stderr.take().unwrap()).unwrap();
+        assert!(
+            message.contains("floating window also reported slot"),
+            "expected contradicted float slot refusal, got: {message}"
+        );
+        assert_eq!(
+            sock.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    // 3. Tab-hidden extra member on destination workspace -> refused in preview / before any action.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = listener(dir.path());
+        let mut client = ChildGuard(
+            cmd(dir.path(), "place")
+                .args(["--oneshot", "--dry-run", "anchor"])
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut hidden = window("hidden", 0, false);
+        hidden["tabbed"] = json!(true);
+        hidden["tab_hidden"] = json!(true);
+        for (q, value) in [
+            ("workspaces", workspace()),
+            ("windows", json!([source, anchor, hidden])),
+        ] {
+            writeln!(request(&sock, json!({"cmd":q})), "{}", json!({"ok":value})).unwrap();
+        }
+        assert!(!client.0.wait().unwrap().success());
+        let message = std::io::read_to_string(client.0.stderr.take().unwrap()).unwrap();
+        assert!(
+            message.contains("tab-hidden"),
+            "expected tab-hidden refusal, got: {message}"
+        );
+        assert_eq!(
+            sock.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    // 4. Legitimate unrelated float (`column = -1, row = -1`) stays allowed in preview.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = listener(dir.path());
+        let mut client = ChildGuard(
+            cmd(dir.path(), "place")
+                .args(["--oneshot", "--dry-run", "anchor"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut good_float = window("float_ok", 0, false);
+        good_float["floating"] = json!(true);
+        good_float["column"] = json!(-1);
+        good_float["row"] = json!(-1);
+        for (q, value) in [
+            ("workspaces", workspace()),
+            ("windows", json!([source, anchor, good_float])),
+        ] {
+            writeln!(request(&sock, json!({"cmd":q})), "{}", json!({"ok":value})).unwrap();
+        }
+        let status = client.0.wait().unwrap();
+        let stdout = std::io::read_to_string(client.0.stdout.take().unwrap()).unwrap();
+        let stderr = std::io::read_to_string(client.0.stderr.take().unwrap()).unwrap();
+        assert!(status.success(), "unrelated float should be allowed: {stderr}");
+        let preview: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(preview["status"], "preview");
+        assert_eq!(preview["next"], "consume_left");
+    }
+}
+
+#[test]
+fn resident_oracle_rejects_destination_workspace_retirement_and_reappearance_across_step() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let sock = listener(dir.path());
+    let _daemon = ChildGuard(cmd(dir.path(), "oracle").spawn().unwrap());
+    let mut watch = request(
+        &sock,
+        json!({"cmd":"subscribe", "events":["windows","workspaces"]}),
+    );
+    until(|| dir.path().join("zk-oracle.sock").exists());
+
+    let source = window("source", 1, true);
+    let anchor = window("anchor", 0, false);
+    let mut source_after = window("source", 0, true);
+    source_after["row"] = json!(1);
+    source_after["y"] = json!(300);
+
+    // Quiet Windows-first baseline startup.
+    let before = json!([source, anchor]);
+    for (family, data) in [("windows", before.clone()), ("workspaces", workspace())] {
+        writeln!(watch, "{}", json!({"event":family,"data":data})).unwrap();
+    }
+    let dry_run = || {
+        let out = cmd(dir.path(), "place")
+            .args(["--dry-run", "anchor"])
+            .output()
+            .unwrap();
+        out.status
+            .success()
+            .then(|| serde_json::from_slice::<Value>(&out.stdout).unwrap())
+    };
+    let mut initial_ws_first_seen = None;
+    until(|| {
+        if let Some(v) = dry_run() {
+            initial_ws_first_seen = v["anchor"]["workspace_first_seen"].as_u64();
+            true
+        } else {
+            false
+        }
+    });
+    let initial_ws_first_seen = initial_ws_first_seen.expect("resident oracle reports workspace_first_seen");
+
+    let mut client = ChildGuard(
+        cmd(dir.path(), "place")
+            .args(["anchor"])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    for (q, value) in [
+        ("windows", before),
+        ("focused-window", source),
+    ] {
+        writeln!(request(&sock, json!({"cmd":q})), "{}", json!({"ok":value})).unwrap();
+    }
+    let mut action_stream = request(&sock, json!({"cmd":"action", "action":"window-consume-left"}));
+
+    // Destination workspace retires and reappears with the SAME id `"ws"`, then windows updates
+    // to the expected target layout. Wait until the oracle has processed all three frames before
+    // acknowledging the action so verification deterministically sees the reincarnated workspace.
+    writeln!(watch, "{}", json!({"event":"workspaces","data":[]})).unwrap();
+    writeln!(watch, "{}", json!({"event":"workspaces","data":workspace()})).unwrap();
+    writeln!(
+        watch,
+        "{}",
+        json!({"event":"windows","data":[anchor, source_after]})
+    )
+    .unwrap();
+    until(|| {
+        dry_run().is_some_and(|v| {
+            v["anchor"]["workspace_first_seen"]
+                .as_u64()
+                .is_some_and(|seen| seen > initial_ws_first_seen)
+                && v["next"].is_null()
+        })
+    });
+    writeln!(action_stream, "{}", json!({"ok":null})).unwrap();
+
+    assert!(!client.0.wait().unwrap().success());
+    let message = std::io::read_to_string(client.0.stderr.take().unwrap()).unwrap();
+    assert!(
+        message.contains("acknowledged but not verified"),
+        "expected verification failure, got: {message}"
+    );
+    assert!(
+        message.contains("changed unexpectedly"),
+        "expected lifetime change rejection, got: {message}"
+    );
+    assert_eq!(
+        sock.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}

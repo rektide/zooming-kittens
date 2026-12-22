@@ -39,12 +39,18 @@ pub(super) struct At<P> {
     // Publication-local lifetime; a one-shot census has no continuity evidence.
     pub first_seen: Option<u64>,
     pub workspace: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_first_seen: Option<u64>,
     pub slot: P,
 }
 
 impl<P> At<P> {
     pub fn same_window(&self, other: &Self) -> bool {
         self.id == other.id && self.first_seen == other.first_seen
+    }
+
+    pub fn same_workspace<Q>(&self, other: &At<Q>) -> bool {
+        self.workspace == other.workspace && self.workspace_first_seen == other.workspace_first_seen
     }
 }
 
@@ -99,6 +105,16 @@ fn map_refusal(refusal: PlaceRefusal) -> io::Error {
             io::Error::other("anchor is floating; choose a tiled window")
         }
         RefusalKind::NotScrolling { .. } => io::Error::other("workspace is not scrolling"),
+        RefusalKind::MissingLayoutMode => {
+            io::Error::other("workspace layout mode is unreported; scrolling mode is required")
+        }
+        RefusalKind::IncompleteStrip => {
+            let detail = refusal
+                .witness
+                .as_ref()
+                .map_or_else(|| "destination strip is incomplete".to_owned(), |w| w.detail.clone());
+            io::Error::other(format!("incomplete destination strip: {detail}"))
+        }
         RefusalKind::SparseStrip => io::Error::other("cannot move through a sparse strip"),
         RefusalKind::ColumnsNotLeftToRight { .. } => {
             io::Error::other("anchor columns are not observably left-to-right")
@@ -106,7 +122,10 @@ fn map_refusal(refusal: PlaceRefusal) -> io::Error {
         RefusalKind::RowsNotTopToBottom { .. } => {
             io::Error::other("anchor rows are not observably top-to-bottom")
         }
-        RefusalKind::NonOrdinary(_) | RefusalKind::MissingSlot | RefusalKind::ContradictedFloatingWithSlot(_) => {
+        RefusalKind::NonOrdinary(_)
+        | RefusalKind::MissingSlot
+        | RefusalKind::ContradictedFloatingWithSlot(_)
+        | RefusalKind::MalformedFloatSlot { .. } => {
             let detail = refusal
                 .witness
                 .as_ref()
@@ -140,6 +159,7 @@ pub(super) fn lookup(view: DesktopView<'_>, selector: &Anchor) -> io::Result<Pla
             id: preview.source.id.as_str().to_owned(),
             first_seen: preview.source.first_seen.map(|seq| seq.0),
             workspace: preview.source.workspace.as_str().to_owned(),
+            workspace_first_seen: preview.source.workspace_first_seen.map(|seq| seq.0),
             slot: preview.source.slot.map(|pos| Slot {
                 column: pos.column,
                 row: pos.row,
@@ -149,6 +169,7 @@ pub(super) fn lookup(view: DesktopView<'_>, selector: &Anchor) -> io::Result<Pla
             id: preview.anchor.id.as_str().to_owned(),
             first_seen: preview.anchor.first_seen.map(|seq| seq.0),
             workspace: preview.anchor.workspace.as_str().to_owned(),
+            workspace_first_seen: preview.anchor.workspace_first_seen.map(|seq| seq.0),
             slot: Slot {
                 column: preview.anchor.slot.column,
                 row: preview.anchor.slot.row,
@@ -219,8 +240,8 @@ impl Placement {
         let new = &after.source;
         if !s.same_window(new)
             || !self.anchor.same_window(&after.anchor)
-            || after.anchor.workspace != self.anchor.workspace
-            || new.workspace != self.anchor.workspace
+            || !self.anchor.same_workspace(&after.anchor)
+            || !new.same_workspace(&self.anchor)
             || self.output != after.output
             || self.without_source() != after.without_source()
         {
