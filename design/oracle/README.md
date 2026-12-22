@@ -6,7 +6,10 @@ resource: /design/oracle/README.md
 status: proposed
 author: model:openai/gpt-6.2-astra
 date: 2026-11-26
+updated: { at: 2026-12-22, by: "model:openai/gpt-6.3-astra" }
 sources:
+  - resource: "opencode://ses_d60e56530ffeQj6QarrPXGH7ch"
+    title: Connect the shared-source proposal to the M3 migration review and next architectural decisions
   - resource: "opencode://ses_de8d5392fffeAq1N9nBVfnWGtH"
     title: Reviewed the design and mapped the requested remote Longcat deployment onto hosted execution
   - resource: sketch0.gpt62a.md
@@ -16,6 +19,10 @@ sources:
 ---
 
 # Shared Oracle
+
+For the current Winstate remake, start with [what ZK should ask of Winstate](winstate-road0.gpt63a.md). The [Phase 1 review and Phase 2 failure cases](phase1-review0.gpt63a.md) show what worked on isolated Umbriel instances and where a controller can still act on obsolete information. In particular, the final check must see the source's installed state even when a local projection is behind.
+
+## Deployment proposal
 
 Start with the [initial sketch](sketch0.gpt62a.md). It asks whether both controllers can share a WinState feed and what each would need from it. [Astra's deeper design](architecture0.ast62h.md) answers: **give embedded and Varlink clients the same observations; run an executing Longcat beside the native feed.** An edit can already be installed at the resident while a remote reader still sees the previous layout. Keeping Longcat's final check, command receipt and refresh in the owning process closes that particular race. It cannot lock the compositor against a later edit.
 
