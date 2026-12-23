@@ -89,6 +89,12 @@ fn render_service(
              [Install]\nWantedBy=default.target\n"
         ));
     };
+    if longcat.subcommand.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "systemd service generation does not apply to `longcat diff`",
+        ));
+    }
     let (backend, compositor, session) = match longcat.backend {
         Backend::Niri => {
             crate::require_feature(cfg!(feature = "niri"), "niri")?;

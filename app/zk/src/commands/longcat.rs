@@ -1,6 +1,51 @@
 use crate::config::{Config, FocusSizing, LongcatConfig};
-use clap::{Args, ValueEnum};
+use clap::{Args, Subcommand, ValueEnum};
 use std::{io, path::PathBuf};
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum LongcatSubcommand {
+    /// Replay a recorded JSONL trace through both legacy and Winstate M3 stock readers and compare decisions.
+    Diff(LongcatDiffArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct LongcatDiffArgs {
+    /// Path to JSONL trace file, or `-` to read from stdin.
+    pub trace: PathBuf,
+    /// Stock Umbriel sizing policy (default from config: sticky-columns).
+    #[arg(long, value_enum)]
+    pub focus_sizing: Option<FocusSizing>,
+    /// Minimum height for any window in pixels.
+    #[arg(long)]
+    pub minimum_height: Option<i32>,
+    /// Minimum width for horizontal secondary sizing in pixels.
+    #[arg(long)]
+    pub minimum_width: Option<i32>,
+    /// Relative active weight; normalized against the other weight.
+    #[arg(long)]
+    pub active_height_proportion: Option<f64>,
+    /// Relative other weight; normalized against the active weight.
+    #[arg(long)]
+    pub other_height_proportion: Option<f64>,
+    /// Quiet interval before stock acquisition or resize guidance.
+    #[arg(long)]
+    pub resize_debounce_ms: Option<u64>,
+    /// Deadline for execution and observed convergence, independent of resize debounce.
+    #[arg(long, default_value = "1500", value_parser = clap::value_parser!(u64).range(1..=60000))]
+    pub convergence_timeout_ms: u64,
+    /// Observe and compare decisions without compiling edge intents.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Immediately deliver simulated `Handled` receipts for compiled edges when traces omit explicit `command_receipt` steps.
+    #[arg(long)]
+    pub simulate_handled: bool,
+    /// Stop replaying at the first mismatch.
+    #[arg(long)]
+    pub fail_fast: bool,
+    /// Print per-step JSONL records in addition to the compact summary JSON.
+    #[arg(short, long)]
+    pub verbose: bool,
+}
 
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
 pub enum Backend {
@@ -31,7 +76,10 @@ pub enum UmbrielControl {
 }
 
 #[derive(Debug, Clone, Args)]
+#[command(args_conflicts_with_subcommands = false)]
 pub struct LongcatCommand {
+    #[command(subcommand)]
+    pub subcommand: Option<LongcatSubcommand>,
     #[arg(long, value_enum, default_value = "niri")]
     pub backend: Backend,
     #[arg(long, value_enum, default_value = "stock")]
@@ -74,52 +122,107 @@ pub struct LongcatCommand {
 }
 
 impl LongcatCommand {
-    pub fn compose(&self, mut config: LongcatConfig) -> io::Result<LongcatConfig> {
-        if let Some(value) = self.focus_sizing {
-            config.focus_sizing = value;
-        }
-        if let Some(value) = self.active_height_proportion {
-            config.active_height_proportion = value;
-        }
-        if let Some(value) = self.other_height_proportion {
-            config.other_height_proportion = value;
-        }
-        if let Some(value) = self.minimum_height {
-            config.minimum_height = value;
-        }
-        if let Some(value) = self.minimum_width {
-            config.minimum_width = value;
-        }
-        if let Some(value) = self.resize_debounce_ms {
-            config.resize_debounce_ms = value;
-        }
-        let a = config.active_height_proportion;
-        let b = config.other_height_proportion;
-        if !a.is_finite()
-            || !b.is_finite()
-            || a <= 0.0
-            || b <= 0.0
-            || !(a + b).is_finite()
-            || config.minimum_height <= 0
-            || config.minimum_width <= 0
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Longcat weights must be positive finite values with a finite sum; minimum-height must be positive; minimum-width must be positive",
-            ));
-        }
-        let share = a / (a + b);
-        if share <= 0.0 || share >= 1.0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "normalized active share is not representable strictly between zero and one",
-            ));
-        }
-        Ok(config)
+    pub fn compose(&self, config: LongcatConfig) -> io::Result<LongcatConfig> {
+        compose_longcat_config(
+            config,
+            self.focus_sizing,
+            self.active_height_proportion,
+            self.other_height_proportion,
+            self.minimum_height,
+            self.minimum_width,
+            self.resize_debounce_ms,
+        )
     }
 }
 
+fn compose_longcat_config(
+    mut config: LongcatConfig,
+    focus_sizing: Option<FocusSizing>,
+    active_height_proportion: Option<f64>,
+    other_height_proportion: Option<f64>,
+    minimum_height: Option<i32>,
+    minimum_width: Option<i32>,
+    resize_debounce_ms: Option<u64>,
+) -> io::Result<LongcatConfig> {
+    if let Some(value) = focus_sizing {
+        config.focus_sizing = value;
+    }
+    if let Some(value) = active_height_proportion {
+        config.active_height_proportion = value;
+    }
+    if let Some(value) = other_height_proportion {
+        config.other_height_proportion = value;
+    }
+    if let Some(value) = minimum_height {
+        config.minimum_height = value;
+    }
+    if let Some(value) = minimum_width {
+        config.minimum_width = value;
+    }
+    if let Some(value) = resize_debounce_ms {
+        config.resize_debounce_ms = value;
+    }
+    let a = config.active_height_proportion;
+    let b = config.other_height_proportion;
+    if !a.is_finite()
+        || !b.is_finite()
+        || a <= 0.0
+        || b <= 0.0
+        || !(a + b).is_finite()
+        || config.minimum_height <= 0
+        || config.minimum_width <= 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Longcat weights must be positive finite values with a finite sum; minimum-height must be positive; minimum-width must be positive",
+        ));
+    }
+    let share = a / (a + b);
+    if share <= 0.0 || share >= 1.0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "normalized active share is not representable strictly between zero and one",
+        ));
+    }
+    Ok(config)
+}
+
 pub async fn run_longcat(command: LongcatCommand) -> io::Result<()> {
+    if let Some(LongcatSubcommand::Diff(diff_args)) = command.subcommand {
+        crate::require_feature(cfg!(feature = "umbriel"), "umbriel")?;
+        let loaded = Config::load(None, None)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        let config = compose_longcat_config(
+            loaded.longcat,
+            diff_args.focus_sizing.or(command.focus_sizing),
+            diff_args
+                .active_height_proportion
+                .or(command.active_height_proportion),
+            diff_args
+                .other_height_proportion
+                .or(command.other_height_proportion),
+            diff_args.minimum_height.or(command.minimum_height),
+            diff_args.minimum_width.or(command.minimum_width),
+            diff_args.resize_debounce_ms.or(command.resize_debounce_ms),
+        )?;
+        #[cfg(feature = "umbriel")]
+        {
+            let options = crate::runner::diff::DiffOptions {
+                config,
+                convergence_timeout_ms: diff_args.convergence_timeout_ms,
+                dry_run: diff_args.dry_run || command.dry_run,
+                simulate_handled: diff_args.simulate_handled,
+                fail_fast: diff_args.fail_fast,
+                verbose: diff_args.verbose || command.verbose_count > 0,
+            };
+            return crate::runner::diff::run_cli(&diff_args.trace, options);
+        }
+        #[cfg(not(feature = "umbriel"))]
+        {
+            let _ = config;
+            unreachable!("umbriel feature required above");
+        }
+    }
     command.backend.require()?;
     // No global CLI defaults are merged: Longcat overrides only explicitly supplied values.
     let loaded = Config::load(None, None)

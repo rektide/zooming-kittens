@@ -3,6 +3,8 @@ mod bridge;
 mod conditional_authority;
 mod control;
 #[cfg(feature = "umbriel")]
+pub mod diff;
+#[cfg(feature = "umbriel")]
 mod feedback;
 mod native;
 mod output;
