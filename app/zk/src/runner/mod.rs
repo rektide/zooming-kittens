@@ -1,5 +1,6 @@
 //! Bounded application composition, not a reusable controller host.
 mod bridge;
+mod conditional_authority;
 mod control;
 #[cfg(feature = "umbriel")]
 mod feedback;
@@ -191,20 +192,22 @@ async fn drive(
                         for _ in 0..8 {
                             match observer.try_recv() {
                                 Ok(Some(update)) => {
-                                    processed = update.after.clone();
-                                    if discontinuity(&control, &update) {
-                                        control.lose("queued native discontinuity");
-                                        control.stopping = true;
-                                        failure = Some(io::Error::new(io::ErrorKind::ConnectionAborted, "queued native discontinuity"));
-                                        stopping_at.get_or_insert(Instant::now() + Duration::from_millis(command.shutdown_timeout_ms));
-                                    }
+                                    ingest_update(
+                                        &mut control,
+                                        &mut processed,
+                                        &mut failure,
+                                        &mut stopping_at,
+                                        command.shutdown_timeout_ms,
+                                        &update,
+                                        "queued native discontinuity",
+                                    );
                                 }
                                 Ok(None) => { caught_up = true; break; }
                                 Err(error) => {
                                     observer_closed = error == ObserveError::Closed;
                                     control.lose(&format!("observer continuity lost: {error}"));
                                     control.stopping = true;
-                                    failure = Some(io::Error::other(error));
+                                    failure.get_or_insert_with(|| io::Error::other(error));
                                     stopping_at.get_or_insert(Instant::now() + Duration::from_millis(command.shutdown_timeout_ms));
                                     // No recovery/reacquisition across an unknown gap.
                                     processed = observer.current();
@@ -267,20 +270,22 @@ async fn drive(
                         let empty = match observer.try_recv() {
                             Ok(None) => true,
                             Ok(Some(update)) => {
-                                processed = update.after.clone();
-                                if discontinuity(&control, &update) {
-                                    control.lose("native continuity changed before send");
-                                    control.stopping = true;
-                                    failure = Some(io::Error::new(io::ErrorKind::ConnectionAborted, "native continuity changed before send"));
-                                    stopping_at.get_or_insert(Instant::now() + Duration::from_millis(command.shutdown_timeout_ms));
-                                }
+                                ingest_update(
+                                    &mut control,
+                                    &mut processed,
+                                    &mut failure,
+                                    &mut stopping_at,
+                                    command.shutdown_timeout_ms,
+                                    &update,
+                                    "native continuity changed before send",
+                                );
                                 false
                             }
                             Err(error) => {
                                 observer_closed = error == ObserveError::Closed;
                                 control.lose(&format!("observer lost continuity before send: {error}"));
                                 control.stopping = true;
-                                failure = Some(io::Error::other(error));
+                                failure.get_or_insert_with(|| io::Error::other(error));
                                 stopping_at.get_or_insert(Instant::now() + Duration::from_millis(command.shutdown_timeout_ms));
                                 processed = observer.current();
                                 false
@@ -293,6 +298,7 @@ async fn drive(
                         }
                         match control.request(&fresh, current) {
                             Ok(request) if executor.is_some() && !command.dry_run => {
+                                control.begin_in_flight(current, &request);
                                 pending = Some(executor.as_ref().expect("executor")(request));
                             }
                             result => {
@@ -314,18 +320,20 @@ async fn drive(
                 event = observer.recv(), if !observer_closed => {
                     match event {
                         Ok(update) => {
-                            processed = update.after.clone();
-                            if discontinuity(&control, &update) {
-                                control.lose("native discontinuity");
-                                control.stopping = true;
-                                failure = Some(io::Error::new(io::ErrorKind::ConnectionAborted, "native discontinuity"));
-                                stopping_at.get_or_insert(Instant::now() + Duration::from_millis(command.shutdown_timeout_ms));
-                            }
+                            ingest_update(
+                                &mut control,
+                                &mut processed,
+                                &mut failure,
+                                &mut stopping_at,
+                                command.shutdown_timeout_ms,
+                                &update,
+                                "native discontinuity",
+                            );
                         }
                         Err(error) => {
                             observer_closed = error == ObserveError::Closed;
                             control.lose(&format!("observer continuity lost: {error}"));
-                            failure = Some(io::Error::other(error));
+                            failure.get_or_insert_with(|| io::Error::other(error));
                             control.stopping = true;
                             stopping_at.get_or_insert(Instant::now() + Duration::from_millis(command.shutdown_timeout_ms));
                             processed = observer.current();
@@ -358,6 +366,28 @@ async fn drive(
             "requested_effect":slot.episode.requested(), "retained_effect_count":slot.episode.effects().len()})).collect::<Vec<_>>() });
     let final_output = sink(final_record);
     result.and(failure.map_or(Ok(()), Err)).and(final_output)
+}
+
+fn ingest_update(
+    control: &mut Control,
+    processed: &mut Arc<zk_desktop::DesktopCapture>,
+    failure: &mut Option<io::Error>,
+    stopping_at: &mut Option<Instant>,
+    shutdown_timeout_ms: u64,
+    update: &zk_desktop::DesktopUpdate,
+    discontinuity_msg: &'static str,
+) {
+    *processed = update.after.clone();
+    if discontinuity(control, update) {
+        control.lose(discontinuity_msg);
+        control.stopping = true;
+        failure.get_or_insert_with(|| {
+            io::Error::new(io::ErrorKind::ConnectionAborted, discontinuity_msg)
+        });
+        stopping_at.get_or_insert(Instant::now() + Duration::from_millis(shutdown_timeout_ms));
+    } else {
+        control.observe_capture(&update.after);
+    }
 }
 
 fn discontinuity(control: &Control, update: &zk_desktop::DesktopUpdate) -> bool {

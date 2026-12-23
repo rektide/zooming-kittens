@@ -312,6 +312,10 @@ pub struct ConditionalAllocation {
     pub content_budget: u32,
     pub members: Vec<AllocationMember>,
     pub edge_gaps: (u32, u32),
+    /// Present when the column is observed losslessly but its saved raw
+    /// baseline weights cannot be restored on the current compositor write
+    /// floor without clamping.
+    pub restore_refusal: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -376,6 +380,9 @@ pub struct DesktopCapture {
     /// When present, this coherent family alone establishes control readiness.
     pub control_status: Option<FamilyStatus>,
     pub allocations: BTreeMap<GroupKey, ConditionalAllocation>,
+    /// Column-local refusal reasons for observed native columns that cannot
+    /// enter conditional allocation (e.g. cramped, tabbed, unsupported).
+    pub allocation_refusals: BTreeMap<GroupKey, String>,
 }
 
 impl DesktopCapture {
@@ -395,6 +402,7 @@ impl DesktopCapture {
             capabilities,
             control_status: None,
             allocations: BTreeMap::new(),
+            allocation_refusals: BTreeMap::new(),
         }
     }
 
@@ -462,9 +470,16 @@ impl Impact {
                 impact.workspaces.insert(key.clone());
             }
         }
-        for key in before.groups.keys().chain(after.groups.keys()) {
+        for key in before
+            .groups
+            .keys()
+            .chain(after.groups.keys())
+            .chain(before.allocation_refusals.keys())
+            .chain(after.allocation_refusals.keys())
+        {
             if before.groups.get(key) != after.groups.get(key)
                 || before.allocations.get(key) != after.allocations.get(key)
+                || before.allocation_refusals.get(key) != after.allocation_refusals.get(key)
             {
                 impact.groups.insert(key.clone());
             }

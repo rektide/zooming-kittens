@@ -31,7 +31,7 @@ use winstate_model::{
 };
 use winstate_reactive::{DesktopCut, FollowEnd, FollowItem, FollowReader, ReactiveCollector};
 use winstate_umbriel::{
-    model::{Selection, layout_state_available, to_protocol_layout_basis},
+    model::{Selection, layout_state_available, to_protocol_layout_basis, validate_layout_column},
     reactive::{StepOutcome, UmbrielReactiveDriver, UmbrielReactiveOptions},
 };
 use zk_longcat::{
@@ -40,6 +40,7 @@ use zk_longcat::{
     PlanKind, Policy, Source as PolicySource, Target, WindowKey as PolicyWindowKey,
 };
 
+use super::conditional_authority::NativeAuthority;
 use crate::{commands::longcat::LongcatCommand, config::LongcatConfig};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -88,10 +89,14 @@ fn validate_accepted_column(
     {
         return Err("invalid native allocation receipt".into());
     }
-    let checked = zk_umbriel::layout::allocation(&reply.accepted)?;
-    let decoded_basis: LayoutBasis =
-        umbriel_protocol::codec::decode(&checked.basis).map_err(|e| e.to_string())?;
-    let target_contents: Vec<u32> = checked.members.iter().map(|m| m.target_content).collect();
+    let validated = validate_layout_column(&reply.accepted).map_err(|e| e.to_string())?;
+    let alloc = validated.check_allocatable().map_err(|e| e.to_string())?;
+    let decoded_basis = validated.to_protocol_basis();
+    let target_contents: Vec<u32> = alloc
+        .member_bounds
+        .iter()
+        .map(|m| m.target_content)
+        .collect();
     if basis_context(&decoded_basis) != basis_context(&sent.expected)
         || target_contents != expected_targets
     {
@@ -290,9 +295,7 @@ struct Slot {
     baseline_context: LayoutBasis,
     baseline_weights: LayoutWeights,
     baseline_edge_gaps: (u32, u32),
-    accepted_basis: LayoutBasis,
-    previous_basis: Option<LayoutBasis>,
-    awaiting_basis: bool,
+    authority: NativeAuthority<LayoutBasis>,
 }
 
 #[derive(Clone)]
@@ -327,6 +330,49 @@ impl ConditionalControl {
 
     fn lose(&mut self, reason: &str) {
         for slot in self.slots.values_mut() {
+            slot.authority.revoke(reason);
+            slot.episode.lose(reason);
+        }
+    }
+
+    /// Folds authority-relevant evidence on every ordered cut as it is drained
+    /// from `FollowReader`, so a transient external basis edit (`A -> B -> A`)
+    /// or column/member disappearance latches `Lost` immediately even when
+    /// `evaluate()` is coalesced.
+    fn observe_cut(&mut self, cut: &DesktopCut, source: SourceId, epoch: Epoch) {
+        let active = active_focus(cut, source);
+        for (key, slot) in &mut self.slots {
+            if slot.authority.is_revoked() {
+                continue;
+            }
+            match find_column_in_cut(cut, source, epoch, self.minimum, key, &active) {
+                Ok(col) => {
+                    if col.context != slot.baseline_context {
+                        if let Some(reason) = slot
+                            .authority
+                            .observe_absent("independent layout context changed")
+                        {
+                            slot.episode.lose(reason);
+                        }
+                    } else if let Some(reason) = slot.authority.observe_basis(&col.basis) {
+                        slot.episode.lose(reason);
+                    }
+                }
+                Err(err) => {
+                    if let Some(reason) = slot.authority.observe_absent(err) {
+                        slot.episode.lose(reason);
+                    }
+                }
+            }
+        }
+    }
+
+    fn begin_in_flight(&mut self, pending: &PendingPlan, proposed: LayoutBasis) {
+        let Some(slot) = self.slots.get_mut(&pending.key) else {
+            return;
+        };
+        if let Err(reason) = slot.authority.begin_in_flight(Some(proposed)) {
+            slot.authority.revoke(&reason);
             slot.episode.lose(reason);
         }
     }
@@ -381,6 +427,10 @@ impl ConditionalControl {
                                 io::ErrorKind::InvalidData,
                                 "episode retention limit (32) reached; restart explicitly",
                             ));
+                        } else if let Err(refusal) =
+                            zk_umbriel::layout::check_restorable_weights(&col.basis.weights)
+                        {
+                            unsupported = Some(refusal);
                         } else if col
                             .observation
                             .members
@@ -414,9 +464,7 @@ impl ConditionalControl {
                                             baseline_context: col.context,
                                             baseline_weights: col.basis.weights.clone(),
                                             baseline_edge_gaps: col.edge_gaps,
-                                            accepted_basis: col.basis,
-                                            previous_basis: None,
-                                            awaiting_basis: false,
+                                            authority: NativeAuthority::new(col.basis),
                                         },
                                     );
                                 }
@@ -433,6 +481,9 @@ impl ConditionalControl {
             }
         }
 
+        // Idempotent fold of the current cut for direct evaluate() calls.
+        self.observe_cut(cut, source, epoch);
+
         let mut rows = Vec::new();
         let mut selected: Option<PendingPlan> = None;
 
@@ -444,36 +495,21 @@ impl ConditionalControl {
                     .is_some_and(|effect| !effect.execution_finished);
 
             let current_col = find_column_in_cut(cut, source, epoch, self.minimum, key, &active);
-            if !pending {
-                match &current_col {
-                    Ok(col) if col.basis == slot.accepted_basis => {
-                        slot.awaiting_basis = false;
-                        slot.previous_basis = None;
-                    }
-                    Ok(col)
-                        if slot.awaiting_basis
-                            && slot.previous_basis.as_ref() == Some(&col.basis) =>
-                    {
-                        if slot
-                            .episode
-                            .next_reconsideration()
-                            .is_some_and(|due| now >= due)
-                        {
-                            slot.episode
-                                .lose("accepted native basis was not observed before deadline");
-                        } else {
-                            rows.push(json!({
-                                "phase": slot.episode.phase(),
-                                "waiting": "accepted native basis observation"
-                            }));
-                            continue;
-                        }
-                    }
-                    _ => {
-                        slot.episode.lose(
-                            "native basis changed independently; no automatic rebasing or restoration",
-                        );
-                    }
+            if !pending && slot.authority.is_awaiting_basis() {
+                if slot
+                    .episode
+                    .next_reconsideration()
+                    .is_some_and(|due| now >= due)
+                {
+                    let msg = "accepted native basis was not observed before deadline";
+                    slot.authority.revoke(msg);
+                    slot.episode.lose(msg);
+                } else {
+                    rows.push(json!({
+                        "phase": slot.episode.phase(),
+                        "waiting": "accepted native basis observation"
+                    }));
+                    continue;
                 }
             }
 
@@ -569,9 +605,14 @@ impl ConditionalControl {
             .plan
             .validate(&col.observation)
             .map_err(|e| format!("plan admission refused: {e:?}"))?;
-        if slot.awaiting_basis || col.basis != slot.accepted_basis {
+        if !slot.authority.can_submit(&col.basis) {
             return Err("native basis no longer matches last accepted authority".into());
         }
+        let expected_basis = slot
+            .authority
+            .accepted_basis()
+            .ok_or("native authority revoked")?
+            .clone();
         if col.basis.axis != ProtoAxis::Vertical
             || !col.basis.supported
             || pending.plan.targets.len() != col.basis.members.len()
@@ -621,7 +662,7 @@ impl ConditionalControl {
 
         Ok(LayoutAllocation {
             target,
-            expected: slot.accepted_basis.clone(),
+            expected: expected_basis,
             weights,
             expected_active,
             target_content_extents,
@@ -634,12 +675,14 @@ impl ConditionalControl {
             .get_mut(&pending.key)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "episode missing"))?;
         let uncertain = matches!(outcome, CommandOutcome::PossiblySent { .. });
+        let non_handled = !matches!(outcome, CommandOutcome::Handled);
         slot.episode
             .record_group(pending.plan.id, outcome)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("command evidence: {e:?}")))?;
-        if uncertain {
-            slot.episode
-                .lose("uncertain native group transmission; authority revoked without replay");
+        if non_handled
+            && let Some(reason) = slot.authority.finish_without_commit(uncertain)
+        {
+            slot.episode.lose(reason);
         }
         Ok(())
     }
@@ -658,9 +701,9 @@ impl ConditionalControl {
                 "native receipt context/targets mismatch",
             ));
         }
-        slot.previous_basis = Some(slot.accepted_basis.clone());
-        slot.accepted_basis = accepted.basis;
-        slot.awaiting_basis = true;
+        if let Some(reason) = slot.authority.accept_receipt(accepted.basis) {
+            slot.episode.lose(reason);
+        }
         self.record(pending, CommandOutcome::Handled)
     }
 
@@ -792,50 +835,23 @@ pub async fn drive(
                     if !follow_closed {
                         for _ in 0..8 {
                             match follow.try_recv() {
-                                Some(Ok(FollowItem::Initial(cut))) => {
-                                    processed_cut = cut;
-                                    if ConditionalControl::has_layout(&processed_cut, source) {
-                                        seen_layout = true;
+                                Some(item) => {
+                                    if !ingest_follow_item(
+                                        &mut control,
+                                        &collector,
+                                        source,
+                                        &mut processed_cut,
+                                        &mut processed_epoch,
+                                        &mut seen_layout,
+                                        &mut follow_closed,
+                                        &mut failure,
+                                        &mut stopping_at,
+                                        command.shutdown_timeout_ms,
+                                        item,
+                                    ) {
+                                        caught_up = true;
+                                        break;
                                     }
-                                }
-                                Some(Ok(FollowItem::Receipt(receipt))) => {
-                                    processed_cut = receipt.after.clone();
-                                    if receipt.delta.source == source {
-                                        processed_epoch = receipt.delta.epoch;
-                                    }
-                                    let lost_layout = seen_layout && !ConditionalControl::has_layout(&processed_cut, source);
-                                    if ConditionalControl::has_layout(&processed_cut, source) {
-                                        seen_layout = true;
-                                    }
-                                    if let Some(disc) = &receipt.delta.discontinuity {
-                                        let msg = match disc {
-                                            Discontinuity::Gap { cause } => format!("native gap: {cause}"),
-                                            Discontinuity::SourceReplaced(_) => "native source replaced".into(),
-                                            Discontinuity::Close { reason } => format!("native closed: {reason}"),
-                                        };
-                                        control.lose(&msg);
-                                        control.stopping = true;
-                                        failure.get_or_insert_with(|| io::Error::new(io::ErrorKind::ConnectionAborted, msg));
-                                        stopping_at.get_or_insert(Instant::now() + Duration::from_millis(command.shutdown_timeout_ms));
-                                    } else if lost_layout {
-                                        control.lose("layout-state family rejected or cleared");
-                                        control.stopping = true;
-                                        failure.get_or_insert_with(|| io::Error::new(io::ErrorKind::ConnectionAborted, "layout-state family invalidated"));
-                                        stopping_at.get_or_insert(Instant::now() + Duration::from_millis(command.shutdown_timeout_ms));
-                                    }
-                                }
-                                Some(Err(end)) => {
-                                    follow_closed = true;
-                                    let msg = format!("follow continuity ended: {end:?}");
-                                    control.lose(&msg);
-                                    control.stopping = true;
-                                    if !matches!(end, FollowEnd::Closed) {
-                                        failure.get_or_insert_with(|| io::Error::other(msg));
-                                    }
-                                    stopping_at.get_or_insert(Instant::now() + Duration::from_millis(command.shutdown_timeout_ms));
-                                    processed_cut = collector.cut();
-                                    caught_up = true;
-                                    break;
                                 }
                                 None => {
                                     caught_up = true;
@@ -921,27 +937,19 @@ pub async fn drive(
 
                         // Pre-send race guard: any newly arrived receipt defers admission.
                         if let Some(item) = follow.try_recv() {
-                            match item {
-                                Ok(FollowItem::Initial(cut)) => processed_cut = cut,
-                                Ok(FollowItem::Receipt(receipt)) => {
-                                    processed_cut = receipt.after.clone();
-                                    if receipt.delta.source == source {
-                                        processed_epoch = receipt.delta.epoch;
-                                    }
-                                    if receipt.delta.discontinuity.is_some() {
-                                        control.lose("native discontinuity before send");
-                                        control.stopping = true;
-                                        failure.get_or_insert_with(|| io::Error::new(io::ErrorKind::ConnectionAborted, "native discontinuity before send"));
-                                        stopping_at.get_or_insert(Instant::now() + Duration::from_millis(command.shutdown_timeout_ms));
-                                    }
-                                }
-                                Err(end) => {
-                                    follow_closed = true;
-                                    control.lose(&format!("follow ended before send: {end:?}"));
-                                    control.stopping = true;
-                                    stopping_at.get_or_insert(Instant::now() + Duration::from_millis(command.shutdown_timeout_ms));
-                                }
-                            }
+                            let _ = ingest_follow_item(
+                                &mut control,
+                                &collector,
+                                source,
+                                &mut processed_cut,
+                                &mut processed_epoch,
+                                &mut seen_layout,
+                                &mut follow_closed,
+                                &mut failure,
+                                &mut stopping_at,
+                                command.shutdown_timeout_ms,
+                                item,
+                            );
                             timer.admit(ScheduleRequest {
                                 key: (),
                                 work: "admission-history-catchup",
@@ -962,6 +970,9 @@ pub async fn drive(
 
                         match control.build_request(&fresh, source, processed_epoch, &current) {
                             Ok(wire) if actuator.is_some() && !command.dry_run => {
+                                let mut proposed = wire.expected.clone();
+                                proposed.weights = wire.weights.clone();
+                                control.begin_in_flight(&current, proposed);
                                 pending_fut = Some(actuator.as_ref().expect("actuator")(wire));
                             }
                             result => {
@@ -994,38 +1005,22 @@ pub async fn drive(
                 }
                 event = follow.recv(), if !follow_closed => {
                     match event {
-                        Some(Ok(FollowItem::Initial(cut))) => {
-                            processed_cut = cut;
-                            if ConditionalControl::has_layout(&processed_cut, source) {
-                                seen_layout = true;
-                            }
-                        }
-                        Some(Ok(FollowItem::Receipt(receipt))) => {
-                            processed_cut = receipt.after.clone();
-                            if receipt.delta.source == source {
-                                processed_epoch = receipt.delta.epoch;
-                            }
-                            let lost_layout = seen_layout && !ConditionalControl::has_layout(&processed_cut, source);
-                            if ConditionalControl::has_layout(&processed_cut, source) {
-                                seen_layout = true;
-                            }
-                            if receipt.delta.discontinuity.is_some() || lost_layout {
-                                control.lose("native discontinuity");
-                                control.stopping = true;
-                                failure.get_or_insert_with(|| io::Error::new(io::ErrorKind::ConnectionAborted, "native discontinuity"));
-                                stopping_at.get_or_insert(Instant::now() + Duration::from_millis(command.shutdown_timeout_ms));
-                            }
-                        }
-                        Some(Err(end)) => {
-                            follow_closed = true;
-                            control.lose(&format!("follow ended: {end:?}"));
-                            if !matches!(end, FollowEnd::Closed) {
-                                failure.get_or_insert_with(|| io::Error::other(format!("follow ended: {end:?}")));
-                            }
-                            control.stopping = true;
-                            stopping_at.get_or_insert(Instant::now() + Duration::from_millis(command.shutdown_timeout_ms));
-                            processed_cut = collector.cut();
-                            if pending_fut.is_none() && matches!(end, FollowEnd::Closed) {
+                        Some(item) => {
+                            let closed_cleanly = matches!(&item, Err(FollowEnd::Closed));
+                            let _ = ingest_follow_item(
+                                &mut control,
+                                &collector,
+                                source,
+                                &mut processed_cut,
+                                &mut processed_epoch,
+                                &mut seen_layout,
+                                &mut follow_closed,
+                                &mut failure,
+                                &mut stopping_at,
+                                command.shutdown_timeout_ms,
+                                item,
+                            );
+                            if pending_fut.is_none() && closed_cleanly {
                                 break;
                             }
                         }
@@ -1076,6 +1071,84 @@ pub async fn drive(
     });
     let final_output = sink(final_record);
     result.and(failure.map_or(Ok(()), Err)).and(final_output)
+}
+
+/// Folds one ordered `FollowReader` item into `control`, returning `false` if
+/// the stream terminated.
+#[allow(clippy::too_many_arguments)]
+fn ingest_follow_item(
+    control: &mut ConditionalControl,
+    collector: &ReactiveCollector,
+    source: SourceId,
+    processed_cut: &mut Arc<DesktopCut>,
+    processed_epoch: &mut Epoch,
+    seen_layout: &mut bool,
+    follow_closed: &mut bool,
+    failure: &mut Option<io::Error>,
+    stopping_at: &mut Option<Instant>,
+    shutdown_timeout_ms: u64,
+    item: Result<FollowItem, FollowEnd>,
+) -> bool {
+    match item {
+        Ok(FollowItem::Initial(cut)) => {
+            *processed_cut = cut;
+            if let Some(src) = processed_cut.core.source(source) {
+                *processed_epoch = src.epoch;
+            }
+            if ConditionalControl::has_layout(processed_cut, source) {
+                *seen_layout = true;
+                control.observe_cut(processed_cut, source, *processed_epoch);
+            }
+            true
+        }
+        Ok(FollowItem::Receipt(receipt)) => {
+            *processed_cut = receipt.after.clone();
+            if receipt.delta.source == source {
+                *processed_epoch = receipt.delta.epoch;
+            }
+            let has_layout = ConditionalControl::has_layout(processed_cut, source);
+            let lost_layout = *seen_layout && !has_layout;
+            if has_layout {
+                *seen_layout = true;
+            }
+            if let Some(disc) = &receipt.delta.discontinuity {
+                let msg = match disc {
+                    Discontinuity::Gap { cause } => format!("native gap: {cause}"),
+                    Discontinuity::SourceReplaced(_) => "native source replaced".into(),
+                    Discontinuity::Close { reason } => format!("native closed: {reason}"),
+                };
+                control.lose(&msg);
+                control.stopping = true;
+                failure.get_or_insert_with(|| io::Error::new(io::ErrorKind::ConnectionAborted, msg));
+                stopping_at.get_or_insert(Instant::now() + Duration::from_millis(shutdown_timeout_ms));
+            } else if lost_layout {
+                control.lose("layout-state family rejected or cleared");
+                control.stopping = true;
+                failure.get_or_insert_with(|| {
+                    io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "layout-state family invalidated",
+                    )
+                });
+                stopping_at.get_or_insert(Instant::now() + Duration::from_millis(shutdown_timeout_ms));
+            } else if has_layout {
+                control.observe_cut(processed_cut, source, *processed_epoch);
+            }
+            true
+        }
+        Err(end) => {
+            *follow_closed = true;
+            let msg = format!("follow continuity ended: {end:?}");
+            control.lose(&msg);
+            control.stopping = true;
+            if !matches!(end, FollowEnd::Closed) {
+                failure.get_or_insert_with(|| io::Error::other(msg));
+            }
+            stopping_at.get_or_insert(Instant::now() + Duration::from_millis(shutdown_timeout_ms));
+            *processed_cut = collector.cut();
+            false
+        }
+    }
 }
 
 /// Standalone entry point for `zk longcat --backend winstate-umbriel --umbriel-control conditional`.
@@ -1560,5 +1633,516 @@ mod tests {
             .find(|r| r["type"] == "longcat-stopped")
             .unwrap();
         assert_eq!(stopped["episodes"][0]["phase"], "Lost");
+    }
+
+    #[tokio::test]
+    async fn direct_winstate_conditional_catches_queued_same_pixel_aba_edit_including_across_drain_boundary() {
+        // Covers the exact Astra probe (external_same_pixel then settled under the same lock
+        // before yielding) plus crossing the 8-item drain boundary in both directions.
+        for (label, pre_dups, post_dups) in [
+            ("astra-probe-B-then-A", 0usize, 1usize),
+            ("across-8-boundary-A8-B-A", 8, 1),
+            ("across-8-boundary-B-A9", 0, 9),
+        ] {
+            let (collector, source, mut decoder) = setup_collector();
+            let follow = collector.follow();
+            let raw_weights = [1.0_f64 / 11.0_f64, 10.0_f64 / 11.0_f64];
+            let initial = make_state(Some("a"), raw_weights, [309, 309], [309, 309]);
+            publish_state(&collector, &mut decoder, source, &initial);
+
+            let sent = Arc::new(Mutex::new(Vec::<LayoutAllocation>::new()));
+            let sent_clone = Arc::clone(&sent);
+            let collector_act = Arc::clone(&collector);
+            let decoder_act = Arc::new(Mutex::new(UmbrielDecoder::new()));
+            let (stop_tx, stop_rx) = oneshot::channel::<io::Result<()>>();
+            let stop_tx = Arc::new(Mutex::new(Some(stop_tx)));
+            let stop_tx_act = Arc::clone(&stop_tx);
+
+            let actuator: ConditionalActuator = Arc::new(move |wire: LayoutAllocation| {
+                let sent = Arc::clone(&sent_clone);
+                let collector = Arc::clone(&collector_act);
+                let decoder = Arc::clone(&decoder_act);
+                let stop_tx = Arc::clone(&stop_tx_act);
+                async move {
+                    let call_idx = {
+                        let mut guard = sent.lock().unwrap();
+                        guard.push(wire.clone());
+                        guard.len()
+                    };
+                    if call_idx > 1 {
+                        return ConditionalTransmission::Rejected(
+                            "unexpected restore attempt after ABA edit".into(),
+                        );
+                    }
+                    let targets: Vec<u32> = wire
+                        .target_content_extents
+                        .as_ref()
+                        .unwrap()
+                        .iter()
+                        .map(|&v| v as u32)
+                        .collect();
+                    let mut accepted_basis = wire.expected.clone();
+                    accepted_basis.weights = wire.weights.clone();
+
+                    let settled = make_state(
+                        Some("a"),
+                        [wire.weights.rows[0], wire.weights.rows[1]],
+                        [targets[0] as i32, targets[1] as i32],
+                        [targets[0] as i32, targets[1] as i32],
+                    );
+                    let mut external_same_pixel = settled.clone();
+                    external_same_pixel.columns[0].basis.weights.rows[0] =
+                        f64::from_bits(wire.weights.rows[0].to_bits() + 1);
+
+                    let collector_bg = Arc::clone(&collector);
+                    let decoder_bg = Arc::clone(&decoder);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                        {
+                            let mut dec = decoder_bg.lock().unwrap();
+                            publish_state(&collector_bg, &mut dec, source, &settled);
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        {
+                            // Publish B and return to A under the same lock before yielding!
+                            let mut dec = decoder_bg.lock().unwrap();
+                            for _ in 0..pre_dups {
+                                publish_state(&collector_bg, &mut dec, source, &settled);
+                            }
+                            publish_state(&collector_bg, &mut dec, source, &external_same_pixel);
+                            for _ in 0..post_dups {
+                                publish_state(&collector_bg, &mut dec, source, &settled);
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        if let Some(tx) = stop_tx.lock().unwrap().take() {
+                            let _ = tx.send(Ok(()));
+                        }
+                    });
+
+                    ConditionalTransmission::Handled(AcceptedColumn {
+                        basis: accepted_basis,
+                        target_contents: targets,
+                    })
+                }
+                .boxed()
+            });
+
+            let mut records = Vec::new();
+            let mut sink = |val: Value| -> io::Result<()> {
+                records.push(val);
+                Ok(())
+            };
+            let cmd = test_cmd();
+            let cfg = LongcatConfig::default();
+            let stop = async move { stop_rx.await.unwrap_or(Ok(())) }.boxed();
+            drive(
+                WinstateSource {
+                    collector,
+                    follow,
+                    source,
+                },
+                Some(actuator),
+                &cmd,
+                &cfg,
+                &mut sink,
+                stop,
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(
+                sent.lock().unwrap().len(),
+                1,
+                "{label}: queued same-pixel ABA edit must prevent automatic restoration"
+            );
+            let stopped = records
+                .iter()
+                .find(|r| r["type"] == "longcat-stopped")
+                .unwrap();
+            assert_eq!(stopped["episodes"][0]["phase"], "Lost", "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_winstate_conditional_duplicate_settled_basis_still_restores_cleanly() {
+        let (collector, source, mut decoder) = setup_collector();
+        let follow = collector.follow();
+        let raw_weights = [1.0_f64 / 11.0_f64, 10.0_f64 / 11.0_f64];
+        let initial = make_state(Some("a"), raw_weights, [309, 309], [309, 309]);
+        publish_state(&collector, &mut decoder, source, &initial);
+
+        let sent = Arc::new(Mutex::new(Vec::<LayoutAllocation>::new()));
+        let sent_clone = Arc::clone(&sent);
+        let collector_act = Arc::clone(&collector);
+        let decoder_act = Arc::new(Mutex::new(UmbrielDecoder::new()));
+        let (stop_tx, stop_rx) = oneshot::channel::<io::Result<()>>();
+        let stop_tx = Arc::new(Mutex::new(Some(stop_tx)));
+        let stop_tx_act = Arc::clone(&stop_tx);
+
+        let actuator: ConditionalActuator = Arc::new(move |wire: LayoutAllocation| {
+            let sent = Arc::clone(&sent_clone);
+            let collector = Arc::clone(&collector_act);
+            let decoder = Arc::clone(&decoder_act);
+            let stop_tx = Arc::clone(&stop_tx_act);
+            async move {
+                let call_idx = {
+                    let mut guard = sent.lock().unwrap();
+                    guard.push(wire.clone());
+                    guard.len()
+                };
+                let targets: Vec<u32> = wire
+                    .target_content_extents
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .map(|&v| v as u32)
+                    .collect();
+                let mut accepted_basis = wire.expected.clone();
+                accepted_basis.weights = wire.weights.clone();
+
+                let next_state = make_state(
+                    if call_idx == 1 { Some("a") } else { None },
+                    [wire.weights.rows[0], wire.weights.rows[1]],
+                    [targets[0] as i32, targets[1] as i32],
+                    [targets[0] as i32, targets[1] as i32],
+                );
+                let collector_bg = Arc::clone(&collector);
+                let decoder_bg = Arc::clone(&decoder);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    {
+                        let mut dec = decoder_bg.lock().unwrap();
+                        publish_state(&collector_bg, &mut dec, source, &next_state);
+                    }
+                    if call_idx == 1 {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        {
+                            // Publish 10 identical settled snapshots across the 8-item boundary.
+                            let mut dec = decoder_bg.lock().unwrap();
+                            for _ in 0..10 {
+                                publish_state(&collector_bg, &mut dec, source, &next_state);
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        if let Some(tx) = stop_tx.lock().unwrap().take() {
+                            let _ = tx.send(Ok(()));
+                        }
+                    }
+                });
+
+                ConditionalTransmission::Handled(AcceptedColumn {
+                    basis: accepted_basis,
+                    target_contents: targets,
+                })
+            }
+            .boxed()
+        });
+
+        let mut records = Vec::new();
+        let mut sink = |val: Value| -> io::Result<()> {
+            records.push(val);
+            Ok(())
+        };
+        let cmd = test_cmd();
+        let cfg = LongcatConfig::default();
+        let stop = async move { stop_rx.await.unwrap_or(Ok(())) }.boxed();
+        drive(
+            WinstateSource {
+                collector,
+                follow,
+                source,
+            },
+            Some(actuator),
+            &cmd,
+            &cfg,
+            &mut sink,
+            stop,
+        )
+        .await
+        .unwrap();
+
+        let requests = sent.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            2,
+            "duplicate identical settled snapshots must NOT revoke authority"
+        );
+        assert_eq!(
+            requests[1].weights.rows[0].to_bits(),
+            raw_weights[0].to_bits()
+        );
+        assert!(
+            records
+                .iter()
+                .any(|r| r["type"] == "longcat" && r["groups"][0]["phase"] == "Restored"),
+            "expected episode to reach Restored cleanly"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_winstate_conditional_in_flight_excursion_stays_lost_after_late_handled_receipt() {
+        let (collector, source, mut decoder) = setup_collector();
+        let follow = collector.follow();
+        let raw_weights = [1.0_f64 / 11.0_f64, 10.0_f64 / 11.0_f64];
+        let initial = make_state(Some("a"), raw_weights, [309, 309], [309, 309]);
+        publish_state(&collector, &mut decoder, source, &initial);
+
+        let sent = Arc::new(Mutex::new(Vec::<LayoutAllocation>::new()));
+        let sent_clone = Arc::clone(&sent);
+        let collector_act = Arc::clone(&collector);
+        let decoder_act = Arc::new(Mutex::new(UmbrielDecoder::new()));
+        let (stop_tx, stop_rx) = oneshot::channel::<io::Result<()>>();
+        let stop_tx = Arc::new(Mutex::new(Some(stop_tx)));
+        let stop_tx_act = Arc::clone(&stop_tx);
+
+        let actuator: ConditionalActuator = Arc::new(move |wire: LayoutAllocation| {
+            let sent = Arc::clone(&sent_clone);
+            let collector = Arc::clone(&collector_act);
+            let decoder = Arc::clone(&decoder_act);
+            let stop_tx = Arc::clone(&stop_tx_act);
+            async move {
+                sent.lock().unwrap().push(wire.clone());
+                let targets: Vec<u32> = wire
+                    .target_content_extents
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .map(|&v| v as u32)
+                    .collect();
+                let mut accepted_basis = wire.expected.clone();
+                accepted_basis.weights = wire.weights.clone();
+
+                let proposed = make_state(
+                    Some("a"),
+                    [wire.weights.rows[0], wire.weights.rows[1]],
+                    [targets[0] as i32, targets[1] as i32],
+                    [targets[0] as i32, targets[1] as i32],
+                );
+                let mut excursion = proposed.clone();
+                excursion.columns[0].basis.weights.rows[0] =
+                    f64::from_bits(wire.weights.rows[0].to_bits() + 1);
+
+                // While RPC is still awaiting its reply: observe proposed, then external excursion,
+                // then return to proposed — THEN return Handled(proposed) late!
+                {
+                    let mut dec = decoder.lock().unwrap();
+                    publish_state(&collector, &mut dec, source, &proposed);
+                    publish_state(&collector, &mut dec, source, &excursion);
+                    publish_state(&collector, &mut dec, source, &proposed);
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                let stop_bg = Arc::clone(&stop_tx);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    if let Some(tx) = stop_bg.lock().unwrap().take() {
+                        let _ = tx.send(Ok(()));
+                    }
+                });
+                ConditionalTransmission::Handled(AcceptedColumn {
+                    basis: accepted_basis,
+                    target_contents: targets,
+                })
+            }
+            .boxed()
+        });
+
+        let mut records = Vec::new();
+        let mut sink = |val: Value| -> io::Result<()> {
+            records.push(val);
+            Ok(())
+        };
+        let cmd = test_cmd();
+        let cfg = LongcatConfig::default();
+        let stop = async move { stop_rx.await.unwrap_or(Ok(())) }.boxed();
+        drive(
+            WinstateSource {
+                collector,
+                follow,
+                source,
+            },
+            Some(actuator),
+            &cmd,
+            &cfg,
+            &mut sink,
+            stop,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(sent.lock().unwrap().len(), 1, "late Handled must not revive authority");
+        let stopped = records
+            .iter()
+            .find(|r| r["type"] == "longcat-stopped")
+            .unwrap();
+        assert_eq!(stopped["episodes"][0]["phase"], "Lost");
+        assert_eq!(
+            stopped["episodes"][0]["requested_effect"]["group_command"],
+            "Handled",
+            "late Handled receipt must still settle the transmission record"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_winstate_conditional_withholds_sub_005_baseline_and_allows_005() {
+        // 1. Sub-0.05 (0.049): observed losslessly in winstate-umbriel, withheld by Longcat (0 calls).
+        {
+            let (collector, source, mut decoder) = setup_collector();
+            let follow = collector.follow();
+            let sub_state = make_state(Some("a"), [0.049, 0.951], [309, 309], [309, 309]);
+            let validated = validate_layout_column(&sub_state.columns[0]).unwrap();
+            assert_eq!(validated.weights.rows[0].get().to_bits(), 0.049_f64.to_bits());
+            publish_state(&collector, &mut decoder, source, &sub_state);
+
+            let sent = Arc::new(Mutex::new(Vec::<LayoutAllocation>::new()));
+            let sent_clone = Arc::clone(&sent);
+            let actuator: ConditionalActuator = Arc::new(move |wire: LayoutAllocation| {
+                let sent = Arc::clone(&sent_clone);
+                async move {
+                    sent.lock().unwrap().push(wire);
+                    ConditionalTransmission::Rejected("should never be called".into())
+                }
+                .boxed()
+            });
+
+            let (stop_tx, stop_rx) = oneshot::channel::<io::Result<()>>();
+            let mut stop_tx = Some(stop_tx);
+            let mut records = Vec::new();
+            let mut sink = |val: Value| -> io::Result<()> {
+                let ready = val["type"] == "longcat" && val["ready"] == true;
+                records.push(val);
+                if ready
+                    && let Some(tx) = stop_tx.take()
+                {
+                    let _ = tx.send(Ok(()));
+                }
+                Ok(())
+            };
+            let cmd = test_cmd();
+            let cfg = LongcatConfig::default();
+            let stop = async move { stop_rx.await.unwrap_or(Ok(())) }.boxed();
+            drive(
+                WinstateSource {
+                    collector,
+                    follow,
+                    source,
+                },
+                Some(actuator),
+                &cmd,
+                &cfg,
+                &mut sink,
+                stop,
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(
+                sent.lock().unwrap().len(),
+                0,
+                "must withhold restore-dependent emphasis below 0.05 floor"
+            );
+            assert!(
+                records.iter().any(|r| {
+                    r["type"] == "longcat"
+                        && r["unsupported"]
+                            .as_str()
+                            .is_some_and(|s| s.contains("0.049") && s.contains("0.05"))
+                }),
+                "expected clear restore floor refusal in unsupported, records: {records:?}"
+            );
+        }
+
+        // 2. Exactly 0.05: proceeds normally with emphasis + restore.
+        {
+            let (collector, source, mut decoder) = setup_collector();
+            let follow = collector.follow();
+            let floor_weights = [0.05_f64, 0.95_f64];
+            let initial = make_state(Some("a"), floor_weights, [309, 309], [309, 309]);
+            publish_state(&collector, &mut decoder, source, &initial);
+
+            let sent = Arc::new(Mutex::new(Vec::<LayoutAllocation>::new()));
+            let sent_clone = Arc::clone(&sent);
+            let collector_act = Arc::clone(&collector);
+            let decoder_act = Arc::new(Mutex::new(UmbrielDecoder::new()));
+            let (stop_tx, stop_rx) = oneshot::channel::<io::Result<()>>();
+            let stop_tx = Arc::new(Mutex::new(Some(stop_tx)));
+            let stop_tx_act = Arc::clone(&stop_tx);
+
+            let actuator: ConditionalActuator = Arc::new(move |wire: LayoutAllocation| {
+                let sent = Arc::clone(&sent_clone);
+                let collector = Arc::clone(&collector_act);
+                let decoder = Arc::clone(&decoder_act);
+                let stop_tx = Arc::clone(&stop_tx_act);
+                async move {
+                    let call_idx = {
+                        let mut guard = sent.lock().unwrap();
+                        guard.push(wire.clone());
+                        guard.len()
+                    };
+                    let targets: Vec<u32> = wire
+                        .target_content_extents
+                        .as_ref()
+                        .unwrap()
+                        .iter()
+                        .map(|&v| v as u32)
+                        .collect();
+                    let mut accepted_basis = wire.expected.clone();
+                    accepted_basis.weights = wire.weights.clone();
+                    let next_state = make_state(
+                        if call_idx == 1 { Some("a") } else { None },
+                        [wire.weights.rows[0], wire.weights.rows[1]],
+                        [targets[0] as i32, targets[1] as i32],
+                        [targets[0] as i32, targets[1] as i32],
+                    );
+                    let collector_bg = Arc::clone(&collector);
+                    let decoder_bg = Arc::clone(&decoder);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                        {
+                            let mut dec = decoder_bg.lock().unwrap();
+                            publish_state(&collector_bg, &mut dec, source, &next_state);
+                        }
+                        if call_idx == 1 {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            if let Some(tx) = stop_tx.lock().unwrap().take() {
+                                let _ = tx.send(Ok(()));
+                            }
+                        }
+                    });
+                    ConditionalTransmission::Handled(AcceptedColumn {
+                        basis: accepted_basis,
+                        target_contents: targets,
+                    })
+                }
+                .boxed()
+            });
+
+            let mut records = Vec::new();
+            let mut sink = |val: Value| -> io::Result<()> {
+                records.push(val);
+                Ok(())
+            };
+            let cmd = test_cmd();
+            let cfg = LongcatConfig::default();
+            let stop = async move { stop_rx.await.unwrap_or(Ok(())) }.boxed();
+            drive(
+                WinstateSource {
+                    collector,
+                    follow,
+                    source,
+                },
+                Some(actuator),
+                &cmd,
+                &cfg,
+                &mut sink,
+                stop,
+            )
+            .await
+            .unwrap();
+
+            let requests = sent.lock().unwrap();
+            assert_eq!(requests.len(), 2, "0.05 baseline weight must emphasize and restore");
+            assert_eq!(requests[1].weights.rows[0].to_bits(), 0.05_f64.to_bits());
+        }
     }
 }

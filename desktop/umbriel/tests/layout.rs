@@ -272,8 +272,38 @@ async fn winstate_backed_layout_preserves_exact_f64_weights_and_isolates_cramped
         1,
         "cramped sibling column must be skipped without dropping the allocatable column"
     );
+    assert_eq!(
+        capture.windows.len(),
+        4,
+        "cramped column's members must remain observed in capture.windows"
+    );
+    assert_eq!(
+        capture.allocation_refusals.len(),
+        1,
+        "cramped column refusal must be preserved separately"
+    );
     assert!(capture.control_status.as_ref().unwrap().is_current());
     source.shutdown().await.unwrap();
     let _ = finish.send(());
     peer.await.unwrap();
+}
+
+#[test]
+fn sub_floor_row_weight_is_observed_losslessly_and_marked_unrestorable() {
+    let mut sub = column();
+    sub.basis.weights.rows = vec![0.049_f64, 0.951_f64];
+    let projected = zk_umbriel::layout::allocation(&sub).unwrap();
+    let decoded_basis: LayoutBasis = umbriel_protocol::codec::decode(&projected.basis).unwrap();
+    assert_eq!(decoded_basis.weights.rows[0].to_bits(), 0.049_f64.to_bits());
+    assert!(
+        projected
+            .restore_refusal
+            .as_deref()
+            .is_some_and(|msg| msg.contains("0.049") && msg.contains("0.05"))
+    );
+
+    let mut at_floor = column();
+    at_floor.basis.weights.rows = vec![0.05_f64, 0.95_f64];
+    let projected_ok = zk_umbriel::layout::allocation(&at_floor).unwrap();
+    assert!(projected_ok.restore_refusal.is_none());
 }

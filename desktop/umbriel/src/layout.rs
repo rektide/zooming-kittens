@@ -4,18 +4,52 @@
 use std::sync::Arc;
 use umbriel_protocol::{codec, model::*};
 use winstate_layout_umbriel::{
-    SecondaryAxis as WinstateSecondaryAxis, UmbrielActiveFocus, UmbrielColumnRef,
-    UmbrielLayoutInputs, UmbrielLayoutOutcome, check_umbriel_native,
+    ColumnIneligible, SecondaryAxis as WinstateSecondaryAxis, UmbrielActiveFocus, UmbrielColumn,
+    UmbrielColumnRef, UmbrielLayoutOutcome,
 };
-use winstate_model::{
-    Commit, CommitPayload, CommitSeq, CommitTiming, CoreState, Epoch as WinstateEpoch,
-    InstanceIdentity, LayoutDomain, SourceId as WinstateSourceId,
-};
+use winstate_model::SourceId as WinstateSourceId;
 use winstate_reactive::DesktopCut;
 use winstate_umbriel::model::{
-    ModelError, UmbrielDecoder, layout_state_available, to_protocol_layout_basis,
+    ModelError, layout_state_available, to_protocol_layout_basis, validate_layout_column,
 };
 use zk_desktop::*;
+
+/// Current Umbriel `ScrollingLayout::setColumnWeights` minimum row weight floor.
+///
+/// Positive raw weights below this floor are valid observed state and preserved
+/// losslessly by Winstate, but cannot currently be submitted back to
+/// `layout-allocate` on restore without clamping.
+pub const COMPOSITOR_MIN_ROW_WEIGHT: f64 = 0.05;
+
+/// Verifies that raw native weights can be submitted back to the compositor's
+/// current `setColumnWeights` write floor (`>= 0.05`) without clamping.
+pub fn check_restorable_weights(weights: &LayoutWeights) -> Result<(), String> {
+    if weights.rows.is_empty() {
+        return Err("baseline column has no row weights to restore".into());
+    }
+    if !weights.top.is_finite()
+        || weights.top < 0.0
+        || !weights.bottom.is_finite()
+        || weights.bottom < 0.0
+    {
+        return Err("baseline edge weights are not restorable on the current compositor".into());
+    }
+    let mut total = weights.top + weights.bottom;
+    for (row, &weight) in weights.rows.iter().enumerate() {
+        if !weight.is_finite() || weight < COMPOSITOR_MIN_ROW_WEIGHT {
+            return Err(format!(
+                "baseline row {row} weight {weight} is below compositor restore floor ({COMPOSITOR_MIN_ROW_WEIGHT}); withholding restore-dependent emphasis rather than clamping"
+            ));
+        }
+        total += weight;
+    }
+    if !total.is_finite() {
+        return Err(
+            "baseline weight sum is not finite; withholding restore-dependent emphasis".into(),
+        );
+    }
+    Ok(())
+}
 
 fn encode(value: &impl serde::Serialize) -> Result<Arc<[u8]>, String> {
     let mut bytes = Vec::new();
@@ -23,19 +57,26 @@ fn encode(value: &impl serde::Serialize) -> Result<Arc<[u8]>, String> {
     Ok(bytes.into())
 }
 
-/// Projects one coupled Winstate [`UmbrielColumnRef`] into ZK's
-/// [`ConditionalAllocation`], using Winstate's canonical solver-feasibility
-/// check (`check_allocatable`) and lossless CAS basis reconstruction
-/// (`to_protocol_layout_basis`).
-pub fn allocation_from_winstate(col_ref: UmbrielColumnRef<'_>) -> Result<ConditionalAllocation, String> {
-    let alloc = col_ref.check_allocatable().map_err(|e| e.to_string())?;
-    let basis = to_protocol_layout_basis(col_ref);
+#[derive(Debug)]
+enum ProjectionError {
+    Ineligible(ColumnIneligible),
+    Encode(String),
+}
+
+fn allocation_from_column(
+    col: &UmbrielColumn,
+    basis: LayoutBasis,
+) -> Result<ConditionalAllocation, ProjectionError> {
+    let alloc = col
+        .check_allocatable()
+        .map_err(ProjectionError::Ineligible)?;
     let mut context = basis.clone();
     context.weights = LayoutWeights {
         rows: Vec::new(),
         top: 0.0,
         bottom: 0.0,
     };
+    let restore_refusal = check_restorable_weights(&basis.weights).err();
     let members = alloc
         .member_bounds
         .into_iter()
@@ -47,73 +88,47 @@ pub fn allocation_from_winstate(col_ref: UmbrielColumnRef<'_>) -> Result<Conditi
         })
         .collect();
     Ok(ConditionalAllocation {
-        basis: encode(&basis)?,
-        context: encode(&context)?,
-        restore_payload: encode(&basis.weights)?,
+        basis: encode(&basis).map_err(ProjectionError::Encode)?,
+        context: encode(&context).map_err(ProjectionError::Encode)?,
+        restore_payload: encode(&basis.weights).map_err(ProjectionError::Encode)?,
         content_budget: alloc.content_budget,
         members,
-        edge_gaps: (col_ref.top_gap as u32, col_ref.bottom_gap as u32),
+        edge_gaps: (col.top_gap as u32, col.bottom_gap as u32),
+        restore_refusal,
+    })
+}
+
+/// Projects one coupled Winstate [`UmbrielColumnRef`] into ZK's
+/// [`ConditionalAllocation`], using Winstate's canonical solver-feasibility
+/// check (`check_allocatable`) and lossless CAS basis reconstruction
+/// (`to_protocol_layout_basis`).
+pub fn allocation_from_winstate(col_ref: UmbrielColumnRef<'_>) -> Result<ConditionalAllocation, String> {
+    allocation_from_column(col_ref.column(), to_protocol_layout_basis(col_ref)).map_err(|e| match e {
+        ProjectionError::Ineligible(err) => err.to_string(),
+        ProjectionError::Encode(err) => err,
     })
 }
 
 /// Validates and projects a standalone wire [`LayoutColumn`] (e.g. from a
-/// `LayoutAllocationResult` receipt or unit test) through the exact same
-/// Winstate `UmbrielDecoder` + `check_allocatable` + `to_protocol_layout_basis`
-/// pipeline used by live observation.
+/// `LayoutAllocationResult` receipt or unit test) directly through Winstate's
+/// typed `validate_layout_column` + `check_allocatable` pipeline without
+/// synthesizing a `LayoutState` or `CoreState`.
 pub fn allocation(column: &LayoutColumn) -> Result<ConditionalAllocation, String> {
-    let synthetic = LayoutState {
-        version: 1,
-        instance: column.basis.instance.clone(),
-        active: None,
-        columns: vec![column.clone()],
-        unsupported_workspaces: Vec::new(),
-    };
-    let mut raw = Vec::new();
-    codec::encode(&synthetic, &mut raw).map_err(|e| e.to_string())?;
+    let validated = validate_layout_column(column).map_err(|e| e.to_string())?;
+    allocation_from_column(validated.column(), validated.to_protocol_basis()).map_err(|e| match e {
+        ProjectionError::Ineligible(err) => err.to_string(),
+        ProjectionError::Encode(err) => err,
+    })
+}
 
-    let mut core = CoreState::new();
-    core.mark_windows_not_selected();
-    core.mark_workspaces_not_selected();
-    core.mark_outputs_not_selected();
-    core.mark_seats_not_selected();
-    core.mark_groups_not_selected();
-
-    let source = WinstateSourceId(1);
-    let epoch = WinstateEpoch::INITIAL;
-    core.apply(Commit::new(
-        CommitSeq(1),
-        source,
-        epoch,
-        CommitPayload::RegisterSource {
-            identity: InstanceIdentity::new("umbriel"),
-            continuous: false,
-        },
-    ))
-    .map_err(|e| e.to_string())?;
-
-    let mut decoder = UmbrielDecoder::new();
-    let commit = decoder
-        .decode_layout_state(CommitSeq(2), source, epoch, CommitTiming::default(), &raw)
-        .map_err(|e| e.to_string())?;
-    let meta = commit.meta();
-    let (delta, layout_write) = core.apply_with_layout(commit).map_err(|e| e.to_string())?;
-    let mut inputs = UmbrielLayoutInputs::new();
-    if let Some(lw) = layout_write {
-        inputs.apply(&core, meta, &delta, lw.umbriel);
-    }
-
-    let ws_id = winstate_model::WorkspaceId::from(column.basis.workspace.as_str());
-    let checked = check_umbriel_native(&core, &inputs, source, &ws_id);
-    match checked.outcome {
-        UmbrielLayoutOutcome::Supported(layout) => {
-            let col_ref = layout
-                .column_ref(0)
-                .ok_or_else(|| "missing validated column".to_string())?;
-            allocation_from_winstate(col_ref)
-        }
-        UmbrielLayoutOutcome::Invalid(err) => Err(err.to_string()),
-        other => Err(format!("column unavailable: {other:?}")),
-    }
+/// Computes the exact serialized post-commit `LayoutBasis` bytes expected if
+/// `request` is accepted by the compositor, so the runner can distinguish its
+/// own in-flight commit from third-party excursions before the RPC reply returns.
+pub fn expected_post_commit_basis(request: &GroupAllocationRequest) -> Result<Arc<[u8]>, String> {
+    let wire = compile(request)?;
+    let mut proposed = wire.expected;
+    proposed.weights = wire.weights;
+    encode(&proposed)
 }
 
 /// Projects a live Winstate [`DesktopCut`] (running in `layout-state`-only mode)
@@ -151,12 +166,7 @@ pub(crate) fn project_from_cut(
             }
         };
 
-        for col_ref in layout.supported_column_refs() {
-            // Cramped or otherwise solver-ineligible columns stay outside
-            // Longcat control without tearing down the rest of the snapshot.
-            let Ok(evidence) = allocation_from_winstate(col_ref) else {
-                continue;
-            };
+        for col_ref in layout.column_refs() {
             let workspace = WorkspaceKey {
                 scope: scope.clone(),
                 native: NativeId::Text(col_ref.workspace().as_str().to_owned()),
@@ -165,6 +175,19 @@ pub(crate) fn project_from_cut(
                 workspace: workspace.clone(),
                 position: NativeId::Number(col_ref.column as u64),
             };
+            capture.workspaces.insert(
+                workspace.clone(),
+                WorkspaceView {
+                    key: workspace.clone(),
+                    name: None,
+                    output: Some(col_ref.output.as_str().to_owned()),
+                    active: false,
+                    focused: false,
+                    layout: Some("scrolling".into()),
+                    geometry: None,
+                    grouping: Evidence::Reported,
+                },
+            );
             let mut members = Vec::with_capacity(col_ref.members.len());
             for member in &col_ref.members {
                 let id = WindowKey {
@@ -180,7 +203,11 @@ pub(crate) fn project_from_cut(
                         group: Some(key.clone()),
                         output: None,
                         presentation: Presentation::default(),
-                        placement: Placement::Tiled,
+                        placement: if member.floating {
+                            Placement::Floating
+                        } else {
+                            Placement::Tiled
+                        },
                         title: None,
                         app_id: None,
                         pid: None,
@@ -203,41 +230,41 @@ pub(crate) fn project_from_cut(
                     },
                 );
             }
-            capture.workspaces.insert(
-                workspace.clone(),
-                WorkspaceView {
-                    key: workspace,
-                    name: None,
-                    output: Some(col_ref.output.as_str().to_owned()),
-                    active: false,
-                    focused: false,
-                    layout: Some("scrolling".into()),
-                    geometry: None,
-                    grouping: Evidence::Reported,
-                },
-            );
-            if capture
-                .groups
-                .insert(
-                    key.clone(),
-                    GroupView {
-                        key: key.clone(),
-                        members,
-                        secondary_axis: Some(match col_ref.axis {
-                            WinstateSecondaryAxis::Vertical => Axis::Vertical,
-                            WinstateSecondaryAxis::Horizontal => Axis::Horizontal,
-                        }),
-                        edge_eligibility: EdgeEligibility::NotSupported,
-                        membership: Evidence::Reported,
-                        bounds: None,
-                        geometry_evidence: Evidence::Reported,
-                    },
-                )
-                .is_some()
-            {
-                return Err("duplicate native column".into());
+
+            // Keep observation separate from column-level solver eligibility:
+            // cramped/tabbed/unsupported columns keep their observed members
+            // and record a column-local refusal, while unexpected encoding
+            // errors propagate instead of being swallowed.
+            match allocation_from_column(col_ref.column(), to_protocol_layout_basis(col_ref)) {
+                Ok(evidence) => {
+                    if capture
+                        .groups
+                        .insert(
+                            key.clone(),
+                            GroupView {
+                                key: key.clone(),
+                                members,
+                                secondary_axis: Some(match col_ref.axis {
+                                    WinstateSecondaryAxis::Vertical => Axis::Vertical,
+                                    WinstateSecondaryAxis::Horizontal => Axis::Horizontal,
+                                }),
+                                edge_eligibility: EdgeEligibility::NotSupported,
+                                membership: Evidence::Reported,
+                                bounds: None,
+                                geometry_evidence: Evidence::Reported,
+                            },
+                        )
+                        .is_some()
+                    {
+                        return Err("duplicate native column".into());
+                    }
+                    capture.allocations.insert(key, evidence);
+                }
+                Err(ProjectionError::Ineligible(err)) => {
+                    capture.allocation_refusals.insert(key, err.to_string());
+                }
+                Err(ProjectionError::Encode(err)) => return Err(err),
             }
-            capture.allocations.insert(key, evidence);
         }
     }
     Ok(())

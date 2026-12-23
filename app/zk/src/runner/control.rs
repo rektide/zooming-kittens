@@ -1,7 +1,8 @@
 use super::bridge::{self, Context};
+use super::conditional_authority::NativeAuthority;
 use crate::config::LongcatConfig;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, io};
+use std::{collections::BTreeMap, io, sync::Arc};
 use zk_desktop::{ConditionalAllocation, DesktopCapture, GroupKey, WindowKey};
 use zk_longcat::{CommandOutcome, Decision, Episode, Phase, Plan, Policy};
 
@@ -13,9 +14,7 @@ pub struct Slot {
 
 struct NativeEpisode {
     baseline: ConditionalAllocation,
-    accepted: ConditionalAllocation,
-    previous_basis: Option<std::sync::Arc<[u8]>>,
-    awaiting_basis: bool,
+    authority: NativeAuthority<Arc<[u8]>>,
 }
 
 #[derive(Clone)]
@@ -54,6 +53,71 @@ impl Control {
 
     pub fn lose(&mut self, reason: &str) {
         for slot in self.slots.values_mut() {
+            if let Some(native) = &mut slot.native {
+                native.authority.revoke(reason);
+            }
+            slot.episode.lose(reason);
+        }
+    }
+
+    /// Folds authority-relevant native evidence on every ordered update as it is
+    /// drained, so a transient external basis edit (`A -> B -> A`) or column
+    /// disappearance is latched immediately even when `evaluate()` is coalesced.
+    pub fn observe_capture(&mut self, capture: &DesktopCapture) {
+        for (key, slot) in &mut self.slots {
+            let Some(native) = &mut slot.native else {
+                continue;
+            };
+            if native.authority.is_revoked() {
+                continue;
+            }
+            if !capture.connected || !capture.is_ready() {
+                if let Some(reason) = native
+                    .authority
+                    .observe_absent("native source disconnected or not ready")
+                {
+                    slot.episode.lose(reason);
+                }
+                continue;
+            }
+            match capture.allocations.get(key) {
+                Some(current) => {
+                    if current.context != native.baseline.context {
+                        if let Some(reason) = native
+                            .authority
+                            .observe_absent("independent layout context changed")
+                        {
+                            slot.episode.lose(reason);
+                        }
+                    } else if let Some(reason) = native.authority.observe_basis(&current.basis) {
+                        slot.episode.lose(reason);
+                    }
+                }
+                None => {
+                    let msg = capture.allocation_refusals.get(key).cloned().unwrap_or_else(
+                        || {
+                            "native basis changed independently; no automatic rebasing or restoration"
+                                .into()
+                        },
+                    );
+                    if let Some(reason) = native.authority.observe_absent(msg) {
+                        slot.episode.lose(reason);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn begin_in_flight(&mut self, sequence: &Sequence, request: &super::native::Request) {
+        let Some(slot) = self.slots.get_mut(&sequence.key) else {
+            return;
+        };
+        let Some(native) = &mut slot.native else {
+            return;
+        };
+        let proposed = proposed_group_basis(request);
+        if let Err(reason) = native.authority.begin_in_flight(proposed) {
+            native.authority.revoke(&reason);
             slot.episode.lose(reason);
         }
     }
@@ -77,7 +141,9 @@ impl Control {
                 .and_then(|id| capture.windows.get(id))
             {
                 if let Some(key) = &active.group {
-                    if !self.slots.contains_key(key) {
+                    if let Some(refusal) = capture.allocation_refusals.get(key) {
+                        unsupported = Some(refusal.clone());
+                    } else if !self.slots.contains_key(key) {
                         match bridge::observation(capture, key, self.minimum, None) {
                             Ok((observation, context)) => {
                                 let overlapping_effect = self.slots.values().any(|slot| {
@@ -107,7 +173,10 @@ impl Control {
                                 } else {
                                     let native = capture.allocations.get(key).cloned();
                                     let created = if let Some(allocation) = &native {
-                                        if observation.members.iter().zip(&allocation.members).any(
+                                        if let Some(refusal) = &allocation.restore_refusal {
+                                            unsupported = Some(refusal.clone());
+                                            None
+                                        } else if observation.members.iter().zip(&allocation.members).any(
                                             |(m, a)| {
                                                 (m.extent - f64::from(a.target_content)).abs()
                                                     > f64::from(self.policy.geometry_tolerance)
@@ -131,6 +200,11 @@ impl Control {
                                                 targets,
                                             ))
                                         }
+                                    } else if capture.control_status.is_some() {
+                                        unsupported = Some(
+                                            "native conditional allocation unavailable for active column".into(),
+                                        );
+                                        None
                                     } else {
                                         Some(Episode::new(observation, self.policy))
                                     };
@@ -143,11 +217,12 @@ impl Control {
                                                         episode,
                                                         context,
                                                         native: native.map(|baseline| {
+                                                            let authority = NativeAuthority::new(
+                                                                baseline.basis.clone(),
+                                                            );
                                                             NativeEpisode {
-                                                                accepted: baseline.clone(),
                                                                 baseline,
-                                                                previous_basis: None,
-                                                                awaiting_basis: false,
+                                                                authority,
                                                             }
                                                         }),
                                                     },
@@ -171,6 +246,10 @@ impl Control {
                     Some("native grouping/secondary axis unavailable; no active window".into());
             }
         }
+        // Idempotent fold of the current capture so direct unit-test calls to
+        // `Control::evaluate` observe the exact same native authority rules as
+        // `runner::drive`'s per-update drain.
+        self.observe_capture(capture);
         let mut rows = Vec::new();
         let mut selected = None;
         for (key, slot) in &mut self.slots {
@@ -180,31 +259,18 @@ impl Control {
                         .episode
                         .requested()
                         .is_some_and(|effect| !effect.execution_finished);
-                if !pending {
-                    match capture.allocations.get(key) {
-                        Some(current) if current.basis == native.accepted.basis => {
-                            native.awaiting_basis = false;
-                            native.previous_basis = None;
-                        }
-                        Some(current)
-                            if native.awaiting_basis
-                                && native.previous_basis.as_ref() == Some(&current.basis) =>
-                        {
-                            if slot
-                                .episode
-                                .next_reconsideration()
-                                .is_some_and(|due| now >= due)
-                            {
-                                slot.episode
-                                    .lose("accepted native basis was not observed before deadline");
-                            } else {
-                                rows.push(json!({"phase":slot.episode.phase(),"waiting":"accepted native basis observation"}));
-                                continue;
-                            }
-                        }
-                        _ => {
-                            slot.episode.lose("native basis changed independently; no automatic rebasing or restoration");
-                        }
+                if !pending && native.authority.is_awaiting_basis() {
+                    if slot
+                        .episode
+                        .next_reconsideration()
+                        .is_some_and(|due| now >= due)
+                    {
+                        let msg = "accepted native basis was not observed before deadline";
+                        native.authority.revoke(msg);
+                        slot.episode.lose(msg);
+                    } else {
+                        rows.push(json!({"phase":slot.episode.phase(),"waiting":"accepted native basis observation"}));
+                        continue;
                     }
                 }
             }
@@ -315,9 +381,14 @@ impl Control {
                 .allocations
                 .get(&sequence.key)
                 .ok_or("native allocation disappeared")?;
-            if native.awaiting_basis || current.basis != native.accepted.basis {
+            if !native.authority.can_submit(&current.basis) {
                 return Err("native basis no longer matches last accepted authority".into());
             }
+            let expected = native
+                .authority
+                .accepted_basis()
+                .ok_or("native authority revoked")?
+                .clone();
             let group = capture.groups.get(&sequence.key).ok_or("group missing")?;
             let expected_active = sequence
                 .plan
@@ -335,7 +406,7 @@ impl Control {
             return Ok(super::native::Request::Group(
                 zk_desktop::GroupAllocationRequest {
                     group: sequence.key.clone(),
-                    expected: native.accepted.basis.clone(),
+                    expected,
                     restore_payload: (sequence.plan.kind == zk_longcat::PlanKind::Restore)
                         .then(|| native.baseline.restore_payload.clone()),
                     targets: sequence
@@ -381,6 +452,7 @@ impl Control {
             .ok_or_else(|| bridge::invalid("episode missing"))?;
         let uncertain =
             sequence.group_submission && matches!(outcome, CommandOutcome::PossiblySent { .. });
+        let non_handled = sequence.group_submission && !matches!(outcome, CommandOutcome::Handled);
         let result = if sequence.group_submission {
             slot.episode.record_group(sequence.plan.id, outcome)
         } else {
@@ -388,7 +460,11 @@ impl Control {
                 .record_command(sequence.plan.id, sequence.next, outcome)
         };
         result.map_err(|e| bridge::invalid(format!("command evidence: {e:?}")))?;
-        if uncertain {
+        if non_handled && let Some(native) = &mut slot.native {
+            if let Some(reason) = native.authority.finish_without_commit(uncertain) {
+                slot.episode.lose(reason);
+            }
+        } else if uncertain {
             slot.episode
                 .lose("uncertain native group transmission; authority revoked without replay");
         }
@@ -423,9 +499,9 @@ impl Control {
         {
             return Err(bridge::invalid("native receipt context/targets mismatch"));
         }
-        native.previous_basis = Some(native.accepted.basis.clone());
-        native.accepted = accepted;
-        native.awaiting_basis = true;
+        if let Some(reason) = native.authority.accept_receipt(accepted.basis) {
+            slot.episode.lose(reason);
+        }
         self.record(sequence, CommandOutcome::Handled)
     }
 
@@ -444,4 +520,17 @@ impl Control {
             .filter_map(|slot| slot.episode.next_reconsideration())
             .min()
     }
+}
+
+#[cfg(feature = "umbriel")]
+fn proposed_group_basis(request: &super::native::Request) -> Option<Arc<[u8]>> {
+    let super::native::Request::Group(group_req) = request else {
+        return None;
+    };
+    zk_umbriel::layout::expected_post_commit_basis(group_req).ok()
+}
+
+#[cfg(not(feature = "umbriel"))]
+fn proposed_group_basis(_request: &super::native::Request) -> Option<Arc<[u8]>> {
+    None
 }
