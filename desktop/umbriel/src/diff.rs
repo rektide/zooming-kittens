@@ -32,7 +32,15 @@ pub enum TraceCommandOutcome {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TraceStep {
     /// Native subscription epoch announcement.
-    Epoch { at_ms: u64, epoch: u64 },
+    Epoch {
+        at_ms: u64,
+        epoch: u64,
+        /// Optional connection serial distinguishing new subscriptions whose
+        /// native wire epoch resets to `1` while preserving raw `epoch` for
+        /// diagnosis.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        connection: Option<u64>,
+    },
     /// Native wire frame — either structured `{ family, data }` or a raw JSON
     /// event envelope string in `raw` (e.g. `{"event":"windows","data":[...]}`).
     Frame {
@@ -40,6 +48,10 @@ pub enum TraceStep {
         position: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         epoch: Option<u64>,
+        /// Optional connection serial identifying which subscription instance
+        /// produced this frame (raw `epoch` and `position` remain unchanged).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        connection: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         family: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -52,6 +64,8 @@ pub enum TraceStep {
         at_ms: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         epoch: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        connection: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
@@ -78,12 +92,32 @@ impl TraceStep {
         }
     }
 
+    /// Optional connection serial stamped on observation-bearing steps.
+    pub fn connection(&self) -> Option<u64> {
+        match self {
+            Self::Epoch { connection, .. }
+            | Self::Frame { connection, .. }
+            | Self::Gap { connection, .. } => *connection,
+            Self::Tick { .. } | Self::CommandReceipt { .. } => None,
+        }
+    }
+
+    /// Convenience constructor for an epoch announcement step.
+    pub fn epoch(at_ms: u64, epoch: u64) -> Self {
+        Self::Epoch {
+            at_ms,
+            epoch,
+            connection: None,
+        }
+    }
+
     /// Convenience constructor for a structured family frame.
     pub fn frame(at_ms: u64, position: u64, family: impl Into<String>, data: Value) -> Self {
         Self::Frame {
             at_ms,
             position,
             epoch: None,
+            connection: None,
             family: Some(family.into()),
             data: Some(data),
             raw: None,
@@ -96,10 +130,32 @@ impl TraceStep {
             at_ms,
             position,
             epoch: None,
+            connection: None,
             family: None,
             data: None,
             raw: Some(raw.into()),
         }
+    }
+
+    /// Convenience constructor for a disconnect gap step.
+    pub fn gap(at_ms: u64, epoch: Option<u64>, reason: Option<String>) -> Self {
+        Self::Gap {
+            at_ms,
+            epoch,
+            connection: None,
+            reason,
+        }
+    }
+
+    /// Attaches a connection serial to an observation-bearing step.
+    pub fn with_connection(mut self, serial: u64) -> Self {
+        match &mut self {
+            Self::Epoch { connection, .. }
+            | Self::Frame { connection, .. }
+            | Self::Gap { connection, .. } => *connection = Some(serial),
+            Self::Tick { .. } | Self::CommandReceipt { .. } => {}
+        }
+        self
     }
 
     /// Converts an observation-bearing trace step (`Epoch`, `Frame`, `Gap`) into
@@ -559,6 +615,14 @@ pub struct DualStep {
     pub winstate_update: Option<DesktopUpdate>,
     pub legacy_capture: Arc<DesktopCapture>,
     pub winstate_capture: Arc<DesktopCapture>,
+    /// Monotonic logical continuity interval mapped for cross-arm comparison.
+    pub continuity_epoch: Epoch,
+    /// Connection serial observed for this step, if supplied.
+    pub connection: Option<u64>,
+    /// Preserved raw wire epoch before logical continuity-interval mapping.
+    pub raw_epoch: Option<u64>,
+    /// Preserved raw native receive position for diagnosis.
+    pub raw_position: Option<u64>,
     /// Semantic parity mismatches for this step: full [`compare_captures`]
     /// whenever either arm is ready, or strict non-ready safety/health
     /// invariants when both arms are not ready.
@@ -570,9 +634,18 @@ pub struct DualStep {
 
 /// Pure synchronous dual-arm stock reader feeding each [`Observation`] into both
 /// the legacy [`Reducer`] and the Winstate M3 [`WinstateStockReducer`].
+///
+/// Tracks a monotonic logical `continuity_epoch` per connection/reconnect
+/// interval so new subscriptions whose raw wire epoch resets to `1` after a
+/// `Gap` or connection serial change are mapped to the next logical interval
+/// before legacy replay while preserving raw `(epoch, position)` for diagnosis.
 pub struct DualReader {
     legacy: Reducer,
     winstate: WinstateStockReducer,
+    logical_epoch: u64,
+    current_connection: Option<u64>,
+    current_raw_epoch: Option<u64>,
+    awaiting_new_interval: bool,
 }
 
 impl DualReader {
@@ -580,6 +653,10 @@ impl DualReader {
         Self {
             legacy: Reducer::new(source.clone()),
             winstate: WinstateStockReducer::new(source),
+            logical_epoch: 0,
+            current_connection: None,
+            current_raw_epoch: None,
+            awaiting_new_interval: false,
         }
     }
 
@@ -589,6 +666,10 @@ impl DualReader {
 
     pub fn winstate(&self) -> &WinstateStockReducer {
         &self.winstate
+    }
+
+    pub fn continuity_epoch(&self) -> Epoch {
+        Epoch(self.logical_epoch)
     }
 
     pub fn legacy_capture(&self) -> Arc<DesktopCapture> {
@@ -604,17 +685,189 @@ impl DualReader {
         now: Duration,
         observation: Observation,
     ) -> Result<DualStep, ReduceError> {
-        let was_gap = matches!(observation, Observation::Gap { .. });
-        let legacy_update = self.legacy.apply(now, observation.clone())?;
-        let winstate_update = self.winstate.apply(now, observation)?;
-        Ok(self.finish_step(legacy_update, winstate_update, was_gap))
+        self.apply_with_connection(now, None, observation)
+    }
+
+    /// Feeds one raw [`Observation`] tagged with an optional `connection` serial
+    /// into both stock readers, mapping reconnect/new-connection continuity
+    /// intervals to monotonic logical epochs before feeding legacy [`Reducer`]
+    /// while preserving raw `(epoch, position)` on the returned [`DualStep`].
+    pub fn apply_with_connection(
+        &mut self,
+        now: Duration,
+        connection: Option<u64>,
+        observation: Observation,
+    ) -> Result<DualStep, ReduceError> {
+        let (raw_epoch, raw_position, was_gap) = match &observation {
+            Observation::Epoch { epoch } => (Some(*epoch), None, false),
+            Observation::Frame {
+                epoch, position, ..
+            } => (Some(*epoch), Some(*position), false),
+            Observation::Gap { epoch, .. } => (Some(*epoch), None, true),
+        };
+        let conn_changed = match (self.current_connection, connection) {
+            (Some(prev), Some(next)) => prev != next,
+            _ => false,
+        };
+
+        match observation {
+            Observation::Gap {
+                epoch: raw_ep,
+                terminal,
+            } => {
+                if let Some(c) = connection {
+                    self.current_connection = Some(c);
+                }
+                let legacy_epoch = if self.logical_epoch == 0 {
+                    raw_ep
+                } else {
+                    self.logical_epoch
+                };
+                self.awaiting_new_interval = true;
+                let legacy_obs = Observation::Gap {
+                    epoch: legacy_epoch,
+                    terminal: terminal.clone(),
+                };
+                let winstate_obs = Observation::Gap {
+                    epoch: raw_ep,
+                    terminal,
+                };
+                let legacy_update = self.legacy.apply(now, legacy_obs)?;
+                let winstate_update = self.winstate.apply(now, winstate_obs)?;
+                Ok(self.finish_step(
+                    legacy_update,
+                    winstate_update,
+                    was_gap,
+                    connection.or(self.current_connection),
+                    raw_epoch,
+                    raw_position,
+                ))
+            }
+            Observation::Epoch { epoch: raw_ep } => {
+                let needs_new_interval = self.logical_epoch == 0
+                    || self.awaiting_new_interval
+                    || conn_changed
+                    || self.current_raw_epoch.is_some_and(|prev| raw_ep != prev);
+                let winstate_needs_replace =
+                    self.logical_epoch > 0 && !self.awaiting_new_interval && needs_new_interval;
+
+                if needs_new_interval {
+                    self.logical_epoch = self.logical_epoch.saturating_add(1);
+                    self.awaiting_new_interval = false;
+                }
+                if let Some(c) = connection {
+                    self.current_connection = Some(c);
+                }
+                self.current_raw_epoch = Some(raw_ep);
+
+                let legacy_update = self.legacy.apply(
+                    now,
+                    Observation::Epoch {
+                        epoch: self.logical_epoch,
+                    },
+                )?;
+                let winstate_update = if winstate_needs_replace {
+                    Some(self.winstate.replace_source(
+                        now,
+                        format!(
+                            "continuity interval {} (connection={:?}, raw_epoch={})",
+                            self.logical_epoch, self.current_connection, raw_ep
+                        ),
+                    )?)
+                } else {
+                    self.winstate
+                        .apply(now, Observation::Epoch { epoch: raw_ep })?
+                };
+                Ok(self.finish_step(
+                    legacy_update,
+                    winstate_update,
+                    was_gap,
+                    connection.or(self.current_connection),
+                    raw_epoch,
+                    raw_position,
+                ))
+            }
+            Observation::Frame {
+                epoch: raw_ep,
+                position,
+                bytes,
+            } => {
+                let needs_new_interval = self.awaiting_new_interval
+                    || conn_changed
+                    || (self.logical_epoch > 0
+                        && self.current_raw_epoch.is_some_and(|prev| raw_ep != prev));
+                let winstate_needs_replace =
+                    self.logical_epoch > 0 && !self.awaiting_new_interval && needs_new_interval;
+
+                if self.logical_epoch == 0 {
+                    self.logical_epoch = raw_ep;
+                    if let Some(c) = connection {
+                        self.current_connection = Some(c);
+                    }
+                    self.current_raw_epoch = Some(raw_ep);
+                } else if needs_new_interval {
+                    self.logical_epoch = self.logical_epoch.saturating_add(1);
+                    self.awaiting_new_interval = false;
+                    if let Some(c) = connection {
+                        self.current_connection = Some(c);
+                    }
+                    self.current_raw_epoch = Some(raw_ep);
+                    let _ = self.legacy.apply(
+                        now,
+                        Observation::Epoch {
+                            epoch: self.logical_epoch,
+                        },
+                    )?;
+                    if winstate_needs_replace {
+                        let _ = self.winstate.replace_source(
+                            now,
+                            format!(
+                                "continuity interval {} (connection={:?}, raw_epoch={})",
+                                self.logical_epoch, self.current_connection, raw_ep
+                            ),
+                        )?;
+                    }
+                } else if let Some(c) = connection {
+                    self.current_connection = Some(c);
+                }
+
+                let legacy_obs = Observation::Frame {
+                    epoch: self.logical_epoch,
+                    position,
+                    bytes: Arc::clone(&bytes),
+                };
+                let winstate_obs = Observation::Frame {
+                    epoch: raw_ep,
+                    position,
+                    bytes,
+                };
+                let legacy_update = self.legacy.apply(now, legacy_obs)?;
+                let winstate_update = self.winstate.apply(now, winstate_obs)?;
+                Ok(self.finish_step(
+                    legacy_update,
+                    winstate_update,
+                    was_gap,
+                    connection.or(self.current_connection),
+                    raw_epoch,
+                    raw_position,
+                ))
+            }
+        }
     }
 
     pub fn loss(&mut self, now: Duration, reason: LossReason) -> Result<DualStep, ReduceError> {
         let was_gap = reason == LossReason::Disconnected;
+        self.awaiting_new_interval = true;
         let legacy_update = Some(self.legacy.loss(reason.clone()));
         let winstate_update = Some(self.winstate.loss(now, reason)?);
-        Ok(self.finish_step(legacy_update, winstate_update, was_gap))
+        Ok(self.finish_step(
+            legacy_update,
+            winstate_update,
+            was_gap,
+            self.current_connection,
+            self.current_raw_epoch,
+            None,
+        ))
     }
 
     fn finish_step(
@@ -622,6 +875,9 @@ impl DualReader {
         legacy_update: Option<DesktopUpdate>,
         winstate_update: Option<DesktopUpdate>,
         was_gap: bool,
+        connection: Option<u64>,
+        raw_epoch: Option<u64>,
+        raw_position: Option<u64>,
     ) -> DualStep {
         let legacy_capture = self.legacy.capture();
         let winstate_capture = self.winstate.capture();
@@ -639,6 +895,10 @@ impl DualReader {
             winstate_update,
             legacy_capture,
             winstate_capture,
+            continuity_epoch: Epoch(self.logical_epoch),
+            connection,
+            raw_epoch,
+            raw_position,
             mismatches,
             transient_non_ready_diffs,
         }

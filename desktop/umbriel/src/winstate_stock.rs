@@ -78,15 +78,33 @@ pub(crate) fn project_cut(
 
     for w in view.windows() {
         let key = window_key(&scope, w.life.id.as_str());
-        let ws_opt = w
-            .home
-            .value()
-            .and_then(|opt| opt.as_ref())
-            .map(|ws| workspace_key(&scope, ws.as_str()));
-        let scratchpad = w.scratchpad.value().and_then(|opt| opt.as_ref());
+        // Required non-Option stock-control fields in `umbriel_protocol::model::Window`
+        // (`workspace`, `scratchpad`, `active`, `floating`, `x/y/w/h`) must be reported
+        // on every window row; omitting any withholds stock readiness (`InvalidSnapshot`),
+        // matching legacy `Reducer`. Working-line optional fields (`output`, `tabbed`,
+        // `tab_hidden`, `fullscreen`, `maximized`, `maximized_to_edges`, `pinned`,
+        // `minimized`, `title_bar`, `tab_index`, `visible`) stay `Option<_>` so
+        // `stock::project_groups` refuses execution (`UnsupportedPresentation` /
+        // `InconsistentMembership`) without rejecting older servers. Display-only
+        // metadata (`title`, `app_id`, `pid`) remains optional.
+        let ws_opt = match w.home.value() {
+            Some(opt) => opt.as_ref().map(|ws| workspace_key(&scope, ws.as_str())),
+            None => {
+                missing_required_stock_field = true;
+                None
+            }
+        };
+        let scratchpad = match w.scratchpad.value() {
+            Some(opt) => opt.as_ref(),
+            None => {
+                missing_required_stock_field = true;
+                None
+            }
+        };
         let flags = w.flags.value();
+        let active_flag = flags.and_then(|f| f.active);
         let floating = flags.and_then(|f| f.floating);
-        if floating.is_none() {
+        if active_flag.is_none() || floating.is_none() {
             missing_required_stock_field = true;
         }
         let placement = if let Some(sp) = scratchpad {
@@ -127,9 +145,12 @@ pub(crate) fn project_cut(
                 }
             }
         }
+        if target_position.is_none() || content_size.is_none() {
+            missing_required_stock_field = true;
+        }
 
         let labels = w.labels.value();
-        let active = active_window_id.is_some_and(|id| *id == w.life.id);
+        let active = active_flag.unwrap_or(false) && active_window_id.is_some_and(|id| *id == w.life.id);
 
         after.windows.insert(
             key.clone(),
@@ -400,7 +421,9 @@ pub fn attach_stock(
     let mut current = empty_arc.clone();
     let mut active_source = fallback_source;
     let mut seen_any_ready = false;
-    let mut epoch_offset: u64 = 1;
+    let mut epoch_base_ws: u64 = 0;
+    let mut epoch_base_zk: u64 = 1;
+    let mut epoch_retired = false;
     let mut initial_coords = (active_source, WinstateEpoch::INITIAL, Epoch(0));
     let mut initial_token = (origin, ObservationVersion(0), None);
     let mut already_ended = false;
@@ -413,9 +436,11 @@ pub fn attach_stock(
         Some(Ok(FollowItem::Initial(init_cut))) => {
             let (init_source, init_ws_epoch) = active_source_in_cut(&init_cut, fallback_source);
             active_source = init_source;
+            epoch_base_ws = init_ws_epoch.0;
+            epoch_base_zk = init_ws_epoch.0.saturating_add(1);
             if has_observed_stock_family(&init_cut, active_source) {
                 let positions = init_cut.native_watermarks(active_source);
-                let init_epoch = Epoch(init_ws_epoch.0.saturating_add(epoch_offset));
+                let init_epoch = Epoch(epoch_base_zk);
                 let baseline = Arc::new(project_cut(
                     origin,
                     Scope {
@@ -446,6 +471,19 @@ pub fn attach_stock(
                         .flatten(),
                 );
                 seen_any_ready = baseline.is_ready();
+                epoch_retired = !baseline.is_ready()
+                    && (matches!(
+                        baseline.windows_status.health,
+                        Health::Stale(LossReason::Disconnected | LossReason::EpochChanged)
+                    ) || matches!(
+                        baseline.workspaces_status.health,
+                        Health::Stale(LossReason::Disconnected | LossReason::EpochChanged)
+                    ) || baseline.outputs_status.as_ref().is_some_and(|s| {
+                        matches!(
+                            s.health,
+                            Health::Stale(LossReason::Disconnected | LossReason::EpochChanged)
+                        )
+                    }));
                 let update =
                     DesktopUpdate::new(empty_arc.clone(), baseline.clone(), Continuity::Initial);
                 current = baseline;
@@ -509,14 +547,24 @@ pub fn attach_stock(
                         match disc {
                             Discontinuity::Gap { cause } => {
                                 let reason = map_loss_kind(cause.kind);
-                                let next_epoch = Epoch(delta.epoch.0.saturating_add(epoch_offset));
+                                let was_already_retired = epoch_retired && !current.connected;
+                                if !epoch_retired || current.connected {
+                                    epoch_base_zk = epoch_base_zk.saturating_add(1);
+                                    epoch_retired = true;
+                                }
+                                epoch_base_ws = delta.epoch.0;
+                                let next_epoch = Epoch(epoch_base_zk);
+                                let _ = coord_tx.send((active_source, delta.epoch, next_epoch));
+                                if was_already_retired {
+                                    token_tx.send_replace((origin, current.version, None));
+                                    continue;
+                                }
                                 let after = make_stale_capture(
                                     &current,
                                     &source,
                                     next_epoch,
                                     reason.clone(),
                                 );
-                                let _ = coord_tx.send((active_source, delta.epoch, next_epoch));
                                 token_tx.send_replace((origin, after.version, None));
                                 let mut update = DesktopUpdate::new(
                                     current.clone(),
@@ -529,19 +577,31 @@ pub fn attach_stock(
                             }
                             Discontinuity::SourceReplaced(replaced) => {
                                 active_source = replaced.new_source;
-                                let next_epoch = Epoch(current.scope.epoch.0.saturating_add(1));
-                                epoch_offset = next_epoch.0;
+                                let was_already_retired = epoch_retired && !current.connected;
+                                if !epoch_retired {
+                                    epoch_base_zk = epoch_base_zk.saturating_add(1);
+                                    epoch_retired = true;
+                                }
+                                epoch_base_ws = WinstateEpoch::INITIAL.0;
+                                let next_epoch = Epoch(epoch_base_zk);
+                                let _ = coord_tx.send((
+                                    active_source,
+                                    WinstateEpoch::INITIAL,
+                                    next_epoch,
+                                ));
+                                if was_already_retired {
+                                    // Already retired and disconnected by the preceding Gap in
+                                    // this continuity epoch; bind the new source without bumping
+                                    // Epoch or publishing a second retirement.
+                                    token_tx.send_replace((origin, current.version, None));
+                                    continue;
+                                }
                                 let after = make_stale_capture(
                                     &current,
                                     &source,
                                     next_epoch,
                                     LossReason::EpochChanged,
                                 );
-                                let _ = coord_tx.send((
-                                    active_source,
-                                    WinstateEpoch::INITIAL,
-                                    next_epoch,
-                                ));
                                 token_tx.send_replace((origin, after.version, None));
                                 let mut update = DesktopUpdate::new(
                                     current.clone(),
@@ -579,7 +639,10 @@ pub fn attach_stock(
                     // onto this exact cut — never sample a side channel.
                     let positions = receipt.after.native_watermarks(active_source);
 
-                    let epoch = Epoch(delta.epoch.0.saturating_add(epoch_offset));
+                    let epoch = Epoch(
+                        epoch_base_zk
+                            .saturating_add(delta.epoch.0.saturating_sub(epoch_base_ws)),
+                    );
                     let next_version = ObservationVersion(
                         current
                             .version
@@ -628,6 +691,7 @@ pub fn attach_stock(
                     };
                     if after.is_ready() {
                         seen_any_ready = true;
+                        epoch_retired = false;
                     }
                     let mut update = DesktopUpdate::new(current.clone(), after.clone(), continuity);
                     update
@@ -803,7 +867,9 @@ pub struct WinstateStockReducer {
     ws_source: WinstateSourceId,
     current: Arc<DesktopCapture>,
     seen_any_ready: bool,
-    epoch_offset: u64,
+    epoch_base_ws: u64,
+    epoch_base_zk: u64,
+    epoch_retired: bool,
 }
 
 impl WinstateStockReducer {
@@ -846,7 +912,9 @@ impl WinstateStockReducer {
             ws_source,
             current: Arc::new(initial),
             seen_any_ready: false,
-            epoch_offset: 1,
+            epoch_base_ws: 0,
+            epoch_base_zk: 1,
+            epoch_retired: false,
         }
     }
 
@@ -897,7 +965,12 @@ impl WinstateStockReducer {
                         },
                     )
                     .map_err(|e| crate::ReduceError(e.to_string()))?;
-                let next_epoch = Epoch(delta.epoch.0.saturating_add(self.epoch_offset));
+                if !self.epoch_retired || self.current.connected {
+                    self.epoch_base_zk = self.epoch_base_zk.saturating_add(1);
+                    self.epoch_retired = true;
+                }
+                self.epoch_base_ws = delta.epoch.0;
+                let next_epoch = Epoch(self.epoch_base_zk);
                 let after = make_stale_capture(
                     &self.current,
                     &self.source,
@@ -1010,7 +1083,12 @@ impl WinstateStockReducer {
                                 },
                             )
                             .map_err(|e| crate::ReduceError(e.to_string()))?;
-                        let next_epoch = Epoch(delta.epoch.0.saturating_add(self.epoch_offset));
+                        if !self.epoch_retired || self.current.connected {
+                            self.epoch_base_zk = self.epoch_base_zk.saturating_add(1);
+                            self.epoch_retired = true;
+                        }
+                        self.epoch_base_ws = delta.epoch.0;
+                        let next_epoch = Epoch(self.epoch_base_zk);
                         let after = make_stale_capture(
                             &self.current,
                             &self.source,
@@ -1055,8 +1133,12 @@ impl WinstateStockReducer {
                 },
             )
             .map_err(|e| crate::ReduceError(e.to_string()))?;
-        let next_epoch = Epoch(self.current.scope.epoch.0.saturating_add(1));
-        self.epoch_offset = next_epoch.0;
+        if !self.epoch_retired {
+            self.epoch_base_zk = self.epoch_base_zk.saturating_add(1);
+            self.epoch_retired = true;
+        }
+        self.epoch_base_ws = WinstateEpoch::INITIAL.0;
+        let next_epoch = Epoch(self.epoch_base_zk);
         let after = make_stale_capture(
             &self.current,
             &self.source,
@@ -1098,7 +1180,12 @@ impl WinstateStockReducer {
                 },
             )
             .map_err(|e| crate::ReduceError(e.to_string()))?;
-        let next_epoch = Epoch(delta.epoch.0.saturating_add(self.epoch_offset));
+        if !self.epoch_retired || self.current.connected {
+            self.epoch_base_zk = self.epoch_base_zk.saturating_add(1);
+            self.epoch_retired = true;
+        }
+        self.epoch_base_ws = delta.epoch.0;
+        let next_epoch = Epoch(self.epoch_base_zk);
         let after = make_stale_capture(&self.current, &self.source, next_epoch, reason.clone());
         let mut update = DesktopUpdate::new(
             self.current.clone(),
@@ -1134,7 +1221,10 @@ impl WinstateStockReducer {
         }
         let cut = self.collector.cut();
         let positions = cut.native_watermarks(self.ws_source);
-        let epoch = Epoch(delta.epoch.0.saturating_add(self.epoch_offset));
+        let epoch = Epoch(
+            self.epoch_base_zk
+                .saturating_add(delta.epoch.0.saturating_sub(self.epoch_base_ws)),
+        );
         let next_version = ObservationVersion(
             self.current
                 .version
@@ -1176,6 +1266,7 @@ impl WinstateStockReducer {
         };
         if after.is_ready() {
             self.seen_any_ready = true;
+            self.epoch_retired = false;
         }
         let mut update = DesktopUpdate::new(self.current.clone(), after.clone(), continuity);
         update

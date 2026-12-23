@@ -193,7 +193,7 @@ fn dual_reader_reconnect_and_winstate_replace_source_recover_cleanly() {
 
     // Epoch 1 -> ready
     for step in [
-        TraceStep::Epoch { at_ms: 0, epoch: 1 },
+        TraceStep::epoch(0, 1),
         TraceStep::frame(
             10,
             1,
@@ -212,14 +212,10 @@ fn dual_reader_reconnect_and_winstate_replace_source_recover_cleanly() {
     assert!(compare_captures(&dual.legacy_capture(), &dual.winstate_capture()).is_empty());
 
     // Gap -> disconnected & stale
-    let gap_obs = TraceStep::Gap {
-        at_ms: 100,
-        epoch: Some(1),
-        reason: Some("peer closed".into()),
-    }
-    .to_observation(1)
-    .unwrap()
-    .unwrap();
+    let gap_obs = TraceStep::gap(100, Some(1), Some("peer closed".into()))
+        .to_observation(1)
+        .unwrap()
+        .unwrap();
     let gap = dual.apply(Duration::from_millis(100), gap_obs).unwrap();
     assert!(gap.mismatches.is_empty(), "{:?}", gap.mismatches);
     assert!(!gap.legacy_capture.is_ready());
@@ -229,7 +225,7 @@ fn dual_reader_reconnect_and_winstate_replace_source_recover_cleanly() {
 
     // Epoch 2 -> fresh 3-family readiness
     for step in [
-        TraceStep::Epoch { at_ms: 200, epoch: 2 },
+        TraceStep::epoch(200, 2),
         TraceStep::frame(
             210,
             1,
@@ -426,9 +422,10 @@ fn compare_captures_ignores_origin_and_version_but_catches_semantic_perturbation
 #[test]
 fn trace_step_serialization_and_bare_wire_event_parsing() {
     let steps = vec![
-        TraceStep::Epoch { at_ms: 0, epoch: 1 },
+        TraceStep::epoch(0, 1),
+        TraceStep::epoch(5, 1).with_connection(2),
         TraceStep::frame(10, 1, "windows", json!([])),
-        TraceStep::raw_frame(20, 2, r#"{"event":"outputs","data":[]}"#),
+        TraceStep::raw_frame(20, 2, r#"{"event":"outputs","data":[]}"#).with_connection(2),
         TraceStep::Tick { at_ms: 600 },
         TraceStep::CommandReceipt {
             at_ms: 610,
@@ -438,11 +435,7 @@ fn trace_step_serialization_and_bare_wire_event_parsing() {
             at_ms: 620,
             outcome: TraceCommandOutcome::Superseded,
         },
-        TraceStep::Gap {
-            at_ms: 700,
-            epoch: Some(1),
-            reason: Some("eof".into()),
-        },
+        TraceStep::gap(700, Some(1), Some("eof".into())).with_connection(2),
     ];
     let mut next_pos = 1u64;
     for step in &steps {
@@ -457,4 +450,197 @@ fn trace_step_serialization_and_bare_wire_event_parsing() {
     assert_eq!(pos, 2);
     assert_eq!(bare.at_ms(), 42);
     assert!(bare.to_observation(1).unwrap().is_some());
+}
+
+#[test]
+fn dual_reader_new_subscription_restarting_at_wire_epoch_1_has_zero_mismatches_and_preserves_raw_coords() {
+    for with_connections in [false, true] {
+        let mut dual = DualReader::new(SourceId::new(Backend::Umbriel, "wire-epoch-reset"));
+        let conn1 = with_connections.then_some(1);
+        let conn2 = with_connections.then_some(2);
+
+        // Connection 1: Epoch(1) -> 3 families -> ready at continuity Epoch(1)
+        let steps_1 = [
+            TraceStep::epoch(0, 1),
+            TraceStep::frame(
+                10,
+                1,
+                "windows",
+                json!([window("upper", "ws", 0), window("lower", "ws", 1)]),
+            ),
+            TraceStep::frame(20, 2, "workspaces", json!([workspace("ws", "OUT")])),
+            TraceStep::frame(30, 3, "outputs", json!([output("OUT")])),
+        ];
+        for step in steps_1 {
+            let obs = step.to_observation(1).unwrap().unwrap();
+            let out = dual
+                .apply_with_connection(Duration::from_millis(step.at_ms()), conn1, obs)
+                .unwrap();
+            assert!(
+                out.mismatches.is_empty(),
+                "with_connections={with_connections}: {:?}",
+                out.mismatches
+            );
+            assert_eq!(out.continuity_epoch, Epoch(1));
+            assert_eq!(out.raw_epoch, Some(1));
+        }
+        assert!(dual.legacy_capture().is_ready());
+        assert!(dual.winstate_capture().is_ready());
+
+        // Gap on Epoch(1)
+        let gap_obs = TraceStep::gap(100, Some(1), Some("eof".into()))
+            .to_observation(1)
+            .unwrap()
+            .unwrap();
+        let gap = dual
+            .apply_with_connection(Duration::from_millis(100), conn1, gap_obs)
+            .unwrap();
+        assert!(gap.mismatches.is_empty(), "{:?}", gap.mismatches);
+        assert!(!gap.legacy_capture.is_ready());
+        assert!(!gap.winstate_capture.is_ready());
+
+        // New umbriel-client subscription restarts raw wire epoch at 1!
+        let steps_2 = [
+            TraceStep::epoch(200, 1),
+            TraceStep::frame(
+                210,
+                1,
+                "windows",
+                json!([window("upper", "ws", 0), window("lower", "ws", 1)]),
+            ),
+            TraceStep::frame(220, 2, "workspaces", json!([workspace("ws", "OUT")])),
+            TraceStep::frame(230, 3, "outputs", json!([output("OUT")])),
+        ];
+        for (idx, step) in steps_2.into_iter().enumerate() {
+            let obs = step.to_observation(1).unwrap().unwrap();
+            let out = dual
+                .apply_with_connection(Duration::from_millis(step.at_ms()), conn2, obs)
+                .unwrap();
+            assert!(
+                out.mismatches.is_empty(),
+                "with_connections={with_connections} step={idx}: {:?}",
+                out.mismatches
+            );
+            assert_eq!(out.continuity_epoch, Epoch(2));
+            assert_eq!(out.raw_epoch, Some(1), "raw wire epoch must be preserved");
+            if idx < 3 {
+                assert!(!out.legacy_capture.is_ready(), "must not be ready before all 3 families");
+                assert!(!out.winstate_capture.is_ready(), "must not be ready before all 3 families");
+            } else {
+                assert_eq!(out.raw_position, Some(3));
+                assert!(out.legacy_capture.is_ready());
+                assert!(out.winstate_capture.is_ready());
+            }
+        }
+        assert_eq!(dual.legacy_capture().scope.epoch, Epoch(2));
+        assert_eq!(dual.winstate_capture().scope.epoch, Epoch(2));
+        assert!(compare_captures(&dual.legacy_capture(), &dual.winstate_capture()).is_empty());
+    }
+}
+
+#[test]
+fn dual_reader_matches_on_omitted_active_scratchpad_workspace_and_geometry_and_winstate_single_retires_gap_then_replace() {
+    let mut dual = DualReader::new(SourceId::new(Backend::Umbriel, "missing-required"));
+    dual.apply(Duration::ZERO, umbriel_client::Observation::Epoch { epoch: 1 })
+        .unwrap();
+    let clean = || json!([window("upper", "ws", 0), window("lower", "ws", 1)]);
+    dual.apply(Duration::from_millis(10), frame(1, 1, "windows", clean()))
+        .unwrap();
+    dual.apply(
+        Duration::from_millis(20),
+        frame(1, 2, "workspaces", json!([workspace("ws", "OUT")])),
+    )
+    .unwrap();
+    let ready = dual
+        .apply(
+            Duration::from_millis(30),
+            frame(1, 3, "outputs", json!([output("OUT")])),
+        )
+        .unwrap();
+    assert!(ready.mismatches.is_empty(), "{:?}", ready.mismatches);
+    assert!(ready.legacy_capture.is_ready() && ready.winstate_capture.is_ready());
+
+    let mut pos = 3u64;
+    for omitted in ["active", "scratchpad", "floating", "workspace", "x", "w"] {
+        let mut bad = clean();
+        bad[1].as_object_mut().unwrap().remove(omitted);
+        pos += 1;
+        let step = dual
+            .apply(Duration::from_millis(pos * 10), frame(1, pos, "windows", bad))
+            .unwrap();
+        assert!(
+            step.mismatches.is_empty(),
+            "omitted `{omitted}` produced mismatches: {:?}",
+            step.mismatches
+        );
+        assert!(!step.legacy_capture.is_ready(), "omitted `{omitted}` legacy ready");
+        assert!(!step.winstate_capture.is_ready(), "omitted `{omitted}` winstate ready");
+        assert_eq!(
+            step.winstate_capture.windows_status.health,
+            Health::Stale(LossReason::InvalidSnapshot),
+            "omitted `{omitted}` winstate health"
+        );
+
+        // Recovery frame restores strict parity!
+        pos += 1;
+        let rec = dual
+            .apply(Duration::from_millis(pos * 10), frame(1, pos, "windows", clean()))
+            .unwrap();
+        assert!(rec.mismatches.is_empty(), "recovery after `{omitted}`: {:?}", rec.mismatches);
+        assert!(rec.legacy_capture.is_ready() && rec.winstate_capture.is_ready());
+    }
+
+    // WinstateStockReducer single retirement on Gap followed by replace_source (Epoch(1) -> Epoch(2), NOT Epoch(3)).
+    let mut ws = WinstateStockReducer::new(SourceId::new(Backend::Umbriel, "ws-single-retire"));
+    ws.apply(Duration::from_millis(10), frame(1, 1, "windows", clean()))
+        .unwrap();
+    ws.apply(
+        Duration::from_millis(20),
+        frame(1, 2, "workspaces", json!([workspace("ws", "OUT")])),
+    )
+    .unwrap();
+    ws.apply(
+        Duration::from_millis(30),
+        frame(1, 3, "outputs", json!([output("OUT")])),
+    )
+    .unwrap();
+    assert_eq!(ws.capture().scope.epoch, Epoch(1));
+    assert!(ws.capture().is_ready());
+
+    let gap_obs = TraceStep::gap(40, Some(1), Some("eof".into()))
+        .to_observation(1)
+        .unwrap()
+        .unwrap();
+    let after_gap = ws.apply(Duration::from_millis(40), gap_obs).unwrap().unwrap();
+    assert_eq!(after_gap.after.scope.epoch, Epoch(2));
+
+    let after_replace = ws
+        .replace_source(Duration::from_millis(50), "compositor restarted")
+        .unwrap();
+    assert_eq!(
+        after_replace.after.scope.epoch,
+        Epoch(2),
+        "Gap + replace_source must stay on Epoch(2), not bump to Epoch(3)"
+    );
+
+    ws.apply(Duration::from_millis(60), frame(1, 1, "windows", clean()))
+        .unwrap();
+    ws.apply(
+        Duration::from_millis(70),
+        frame(1, 2, "workspaces", json!([workspace("ws", "OUT")])),
+    )
+    .unwrap();
+    ws.apply(
+        Duration::from_millis(80),
+        frame(1, 3, "outputs", json!([output("OUT")])),
+    )
+    .unwrap();
+    assert!(ws.capture().is_ready());
+    assert_eq!(ws.capture().scope.epoch, Epoch(2));
+
+    // Mid-stream replace_source while live/ready (no prior Gap) bumps Epoch(2) -> Epoch(3).
+    let midstream = ws
+        .replace_source(Duration::from_millis(90), "midstream swap")
+        .unwrap();
+    assert_eq!(midstream.after.scope.epoch, Epoch(3));
 }

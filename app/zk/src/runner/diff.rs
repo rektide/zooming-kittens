@@ -581,7 +581,7 @@ impl DiffRunner {
                     .expect("epoch observation");
                 let dual = self
                     .reader
-                    .apply(Duration::from_millis(at_ms), obs)
+                    .apply_with_connection(Duration::from_millis(at_ms), step.connection(), obs)
                     .map_err(io::Error::other)?;
                 for m in dual.mismatches {
                     step_mismatches.push(DiffMismatch::Capture {
@@ -609,7 +609,7 @@ impl DiffRunner {
                     .expect("frame/gap observation");
                 let dual = self
                     .reader
-                    .apply(Duration::from_millis(at_ms), obs)
+                    .apply_with_connection(Duration::from_millis(at_ms), step.connection(), obs)
                     .map_err(io::Error::other)?;
                 for m in dual.mismatches {
                     step_mismatches.push(DiffMismatch::Capture {
@@ -932,6 +932,7 @@ pub fn parse_trace_reader(reader: impl BufRead) -> io::Result<Vec<TraceStep>> {
                 steps.push(TraceStep::Epoch {
                     at_ms: step.at_ms(),
                     epoch: 1,
+                    connection: step.connection(),
                 });
             }
         }
@@ -1252,7 +1253,7 @@ mod tests {
     #[test]
     fn unit_smoke_dual_control_parity_and_intent_compilation() {
         let steps = vec![
-            TraceStep::Epoch { at_ms: 0, epoch: 1 },
+            TraceStep::epoch(0, 1),
             TraceStep::frame(
                 10,
                 1,

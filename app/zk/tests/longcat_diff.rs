@@ -571,3 +571,95 @@ fn diff_cli_replays_real_headless_umbriel_wire_trace_from_file_and_stdin() {
     assert_eq!(summary["mismatches"], json!([]));
     assert_eq!(summary["steps_processed"], json!(23));
 }
+
+#[test]
+fn diff_cli_reconnect_restarting_at_wire_epoch_1_has_zero_mismatches_and_no_action_until_ready() {
+    // Reproduces the exact Winstate reconnect shape where a fresh umbriel-client
+    // subscription restarts raw wire epoch at `1`:
+    //   Epoch(1) -> ready -> focus switch -> Gap -> Epoch(1) -> partial frames -> ready -> focus switch
+    // Verifies BOTH with explicit `connection` serials and without them.
+    for with_connection in [false, true] {
+        let mut trace = vec![
+            json!({"type":"epoch","at_ms":0,"epoch":1}),
+            json!({"type":"frame","at_ms":10,"position":1,"family":"windows","data":[
+                win("upper","ws",0,20,40,800,300,true),
+                win("lower","ws",1,20,360,800,300,false),
+            ]}),
+            json!({"type":"frame","at_ms":20,"position":2,"family":"workspaces","data":[ws("ws",true,"upper")]}),
+            json!({"type":"frame","at_ms":30,"position":3,"family":"outputs","data":[output("OUT")]}),
+            json!({"type":"tick","at_ms":600}),
+            // Focus switch in interval 1 -> compiled intent!
+            json!({"type":"frame","at_ms":650,"position":4,"family":"windows","data":[
+                win("upper","ws",0,20,40,800,300,false),
+                win("lower","ws",1,20,360,800,300,true),
+            ]}),
+            // Disconnect Gap
+            json!({"type":"gap","at_ms":700,"epoch":1,"reason":"new subscription reconnect"}),
+            // New subscription starts at raw wire epoch 1 again!
+            json!({"type":"epoch","at_ms":800,"epoch":1}),
+            // Partial frames before all 3 families arrive: must stay !ready and emit NO intent!
+            json!({"type":"frame","at_ms":810,"position":1,"epoch":1,"family":"windows","data":[
+                win("upper","ws",0,20,40,800,300,true),
+                win("lower","ws",1,20,360,800,300,false),
+            ]}),
+            json!({"type":"frame","at_ms":820,"position":2,"epoch":1,"family":"workspaces","data":[ws("ws",true,"upper")]}),
+            // Third family completes readiness in continuity Epoch(2).
+            json!({"type":"frame","at_ms":830,"position":3,"epoch":1,"family":"outputs","data":[output("OUT")]}),
+            // Quiet acquisition in continuity Epoch(2).
+            json!({"type":"tick","at_ms":1400}),
+            // Continued focus emphasis in continuity Epoch(2).
+            json!({"type":"frame","at_ms":1450,"position":4,"epoch":1,"family":"windows","data":[
+                win("upper","ws",0,20,40,800,300,false),
+                win("lower","ws",1,20,360,800,300,true),
+            ]}),
+        ];
+
+        if with_connection {
+            for (i, item) in trace.iter_mut().enumerate() {
+                let kind = item["type"].as_str().unwrap();
+                if matches!(kind, "epoch" | "frame" | "gap") {
+                    item["connection"] = json!(if i <= 6 { 1 } else { 2 });
+                }
+            }
+        }
+
+        let out = run_diff_file(&trace, &["--simulate-handled", "--verbose"]);
+        assert!(
+            out.status.success(),
+            "with_connection={with_connection}: stderr={}\nstdout={}",
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stdout = String::from_utf8(out.stdout.clone()).unwrap();
+        let rows: Vec<Value> = stdout
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let summary = rows.last().unwrap();
+        assert_eq!(summary["mismatches"], json!([]), "with_connection={with_connection}");
+        assert!(
+            summary["matched_intents"].as_u64().unwrap() >= 2,
+            "with_connection={with_connection}: expected intent in both intervals, got {summary}"
+        );
+        assert!(
+            summary["preference_generation"].as_u64().unwrap() >= 2,
+            "with_connection={with_connection}: expected reacquisition in second interval, got {summary}"
+        );
+
+        // Steps 6 (gap), 7 (epoch 1), 8 (windows only), 9 (workspaces only):
+        // both arms MUST be !ready and MUST emit NO intent until outputs arrives at step 10!
+        for step_idx in [6usize, 7, 8, 9] {
+            let rec = &rows[step_idx];
+            assert_eq!(rec["step_index"], json!(step_idx));
+            assert_eq!(rec["legacy_ready"], json!(false), "step {step_idx}: {rec}");
+            assert_eq!(rec["winstate_ready"], json!(false), "step {step_idx}: {rec}");
+            assert!(
+                rec.get("intent").is_none(),
+                "step {step_idx} must emit no action while !ready: {rec}"
+            );
+        }
+        assert_eq!(rows[10]["legacy_ready"], json!(true));
+        assert_eq!(rows[10]["winstate_ready"], json!(true));
+    }
+}

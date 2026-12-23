@@ -1077,3 +1077,383 @@ async fn different_driver_sessions_at_identical_cut_reject_foreign_plain_and_fro
     peer_a.abort();
     peer_b.abort();
 }
+
+#[tokio::test]
+async fn winstate_stock_refuses_omitted_active_scratchpad_workspace_and_geometry_with_zero_wire_bytes_and_recovers() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use winstate_umbriel::{
+        model::Selection,
+        reactive::{UmbrielReactiveDriver, UmbrielReactiveOptions},
+    };
+    use zk_umbriel::{edge::Transmission, geometry::FrozenGeometry};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock_path = dir.path().join("required-fields-refusal.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let (frame_tx, mut frame_rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    let wire_actions = Arc::new(AtomicUsize::new(0));
+    let wire_actions_srv = Arc::clone(&wire_actions);
+
+    let clean_pair = || {
+        let mut upper = window("upper", "ws", 0);
+        upper["active"] = json!(true);
+        let mut lower = window("lower", "ws", 1);
+        lower["active"] = json!(false);
+        json!([upper, lower])
+    };
+    let initial_windows = clean_pair();
+
+    let peer = tokio::spawn(async move {
+        let (mut sub_stream, first) = read_json_line(&listener).await;
+        assert_eq!(first["cmd"], "subscribe");
+        write_event(&mut sub_stream, "windows", initial_windows).await;
+        write_event(&mut sub_stream, "workspaces", json!([workspace("ws", "OUT")])).await;
+        write_event(&mut sub_stream, "outputs", json!([output("OUT")])).await;
+
+        loop {
+            tokio::select! {
+                Some(data) = frame_rx.recv() => {
+                    write_event(&mut sub_stream, "windows", data).await;
+                }
+                (mut client, q) = read_json_line(&listener) => {
+                    if q["window"] == "zk-qualified-edge-check\0" {
+                        client
+                            .write_all(format!("{}\n", json!({"err":"unknown window: zk-qualified-edge-check\0"})).as_bytes())
+                            .await
+                            .unwrap();
+                    } else {
+                        wire_actions_srv.fetch_add(1, Ordering::SeqCst);
+                        client
+                            .write_all(format!("{}\n", json!({"ok":null})).as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                }
+            }
+        }
+    });
+
+    let mut driver = UmbrielReactiveDriver::open(
+        &sock_path,
+        UmbrielReactiveOptions {
+            selection: Selection::desktop(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    for _ in 0..3 {
+        step_observed(&mut driver).await;
+    }
+
+    let (owner, mut obs) = zk_umbriel::attach_winstate_stock(
+        driver.session(),
+        SourceId::new(Backend::Umbriel, "required-fields"),
+        zk_umbriel::Options::default(),
+    )
+    .unwrap();
+    let initial_cap = obs.recv().await.unwrap().after.clone();
+    let template_req = request(&initial_cap, -0.1);
+    let actuator = owner.edge_actuator().await.unwrap();
+
+    // Test omitting each stock-control-required field from the NON-ACTIVE row (`lower`),
+    // verifying refusal (is_ready == false, InvalidSnapshot, FamilyUnavailable, zero wire bytes
+    // even when attempting execution through the real actuator) followed by clean recovery.
+    for omitted_field in ["active", "scratchpad", "floating", "workspace", "w"] {
+        let mut malformed = clean_pair();
+        malformed[1].as_object_mut().unwrap().remove(omitted_field);
+
+        let before_wire = wire_actions.load(Ordering::SeqCst);
+        frame_tx.send(malformed).unwrap();
+        step_observed(&mut driver).await;
+        let bad_update = obs.recv().await.unwrap();
+        let bad_cap = &bad_update.after;
+
+        assert!(
+            !bad_cap.is_ready(),
+            "omitting `{omitted_field}` on non-active row must withhold readiness"
+        );
+        assert_eq!(
+            bad_cap.windows_status.health,
+            Health::Stale(LossReason::InvalidSnapshot),
+            "omitting `{omitted_field}` must mark windows InvalidSnapshot"
+        );
+        assert!(
+            !bad_cap.capabilities.relative_edge_by_id,
+            "omitting `{omitted_field}` must clear relative_edge_by_id"
+        );
+        assert!(
+            bad_cap
+                .groups
+                .values()
+                .all(|g| g.edge_eligibility == EdgeEligibility::FamilyUnavailable),
+            "omitting `{omitted_field}` must mark every group FamilyUnavailable"
+        );
+
+        let gkey = bad_cap.groups.keys().next().unwrap();
+        assert!(
+            FrozenGeometry::acquire(bad_cap, gkey, 2).is_err(),
+            "omitting `{omitted_field}` must refuse FrozenGeometry acquisition"
+        );
+        let attempted_req = RelativeEdgeRequest {
+            basis: bad_cap.version,
+            ..template_req.clone()
+        };
+        let direct_tx = actuator.execute(attempted_req).await;
+        assert!(
+            matches!(direct_tx, Transmission::Unsent(_) | Transmission::Superseded(_)),
+            "omitting `{omitted_field}` must refuse real actuator execution, got {direct_tx:?}"
+        );
+        assert_eq!(
+            wire_actions.load(Ordering::SeqCst),
+            before_wire,
+            "omitting `{omitted_field}` must send ZERO action bytes on the peer socket"
+        );
+
+        // Next complete valid Windows frame recovers readiness, eligibility, and real actuator sends!
+        frame_tx.send(clean_pair()).unwrap();
+        step_observed(&mut driver).await;
+        let recovered = obs.recv().await.unwrap().after.clone();
+        assert!(
+            recovered.is_ready(),
+            "valid Windows frame after `{omitted_field}` omission must recover readiness"
+        );
+        let rec_gkey = recovered.groups.keys().next().unwrap();
+        assert_eq!(
+            recovered.groups[rec_gkey].edge_eligibility,
+            EdgeEligibility::Eligible
+        );
+        let edge = FrozenGeometry::acquire(&recovered, rec_gkey, 2)
+            .unwrap()
+            .compile(&recovered, 0, 12.0)
+            .unwrap();
+        assert_eq!(
+            actuator.execute_frozen(edge).await,
+            Transmission::Handled,
+            "real actuator must succeed after `{omitted_field}` recovery"
+        );
+        assert_eq!(
+            wire_actions.load(Ordering::SeqCst),
+            before_wire + 1,
+            "expected exactly 1 wire action on recovery after `{omitted_field}`"
+        );
+    }
+
+    owner.shutdown().await.unwrap();
+    driver.close().await.unwrap();
+    peer.abort();
+}
+
+#[tokio::test]
+async fn attach_stock_retires_epoch_once_on_gap_then_replace_source_and_once_on_midstream_replace_source() {
+    use winstate_umbriel::{
+        model::Selection,
+        reactive::{StepOutcome, UmbrielReactiveDriver, UmbrielReactiveOptions},
+    };
+
+    // Part 1: Live Gap followed by ReplaceSource (compositor restart via socket unlink + rebind)
+    // advances zk_desktop::Epoch exactly ONCE (Epoch(1) -> Epoch(2), NOT Epoch(3))!
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("gap-then-replace.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let sock_for_srv = sock_path.clone();
+
+        let peer = tokio::spawn(async move {
+            let (mut stream, _) = read_json_line(&listener).await;
+            write_event(
+                &mut stream,
+                "windows",
+                json!([window("upper", "ws", 0), window("lower", "ws", 1)]),
+            )
+            .await;
+            write_event(&mut stream, "workspaces", json!([workspace("ws", "OUT")])).await;
+            write_event(&mut stream, "outputs", json!([output("OUT")])).await;
+
+            // Wait for restart signal, drop socket + unlink + rebind -> new inode -> ReplaceSource.
+            let _ = ctrl_rx.recv().await;
+            drop(stream);
+            drop(listener);
+            let _ = std::fs::remove_file(&sock_for_srv);
+            let listener2 = UnixListener::bind(&sock_for_srv).unwrap();
+            let (mut stream2, _) = read_json_line(&listener2).await;
+            write_event(
+                &mut stream2,
+                "windows",
+                json!([window("upper", "ws", 0), window("lower", "ws", 1)]),
+            )
+            .await;
+            write_event(&mut stream2, "workspaces", json!([workspace("ws", "OUT")])).await;
+            write_event(&mut stream2, "outputs", json!([output("OUT")])).await;
+            let _ = ctrl_rx.recv().await;
+        });
+
+        let mut driver = UmbrielReactiveDriver::open(
+            &sock_path,
+            UmbrielReactiveOptions {
+                selection: Selection::desktop(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        for _ in 0..3 {
+            step_observed(&mut driver).await;
+        }
+
+        let (owner, mut obs) = zk_umbriel::attach_winstate_stock(
+            driver.session(),
+            SourceId::new(Backend::Umbriel, "single-retire"),
+            zk_umbriel::Options::default(),
+        )
+        .unwrap();
+        let init = obs.recv().await.unwrap();
+        assert!(init.after.is_ready());
+        assert_eq!(init.after.scope.epoch, Epoch(1));
+
+        // Drop connection -> Gap retires Epoch(1) -> Epoch(2).
+        ctrl_tx.send(()).unwrap();
+        assert!(matches!(driver.step().await.unwrap(), StepOutcome::Gap(_)));
+        let gap_upd = obs.recv().await.unwrap();
+        assert!(!gap_upd.after.is_ready());
+        assert!(!gap_upd.after.connected);
+        assert_eq!(gap_upd.after.scope.epoch, Epoch(2));
+        assert_eq!(
+            gap_upd.continuity,
+            Continuity::Discontinuous(LossReason::Disconnected)
+        );
+
+        // Reconnect against new socket inode -> ReplaceSource MUST NOT bump Epoch to 3 or emit a second retirement!
+        let replaced = loop {
+            match driver.reconnect().await {
+                Ok(out) => break out,
+                Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        };
+        assert!(matches!(replaced, StepOutcome::ReplacedSource(_)));
+        tokio::task::yield_now().await;
+        assert!(
+            obs.try_recv().unwrap().is_none(),
+            "ReplaceSource while already retired after Gap must not emit a second retirement"
+        );
+        assert_eq!(obs.current().scope.epoch, Epoch(2));
+
+        // Fresh 3 families arrive on the replacement source -> ready at Epoch(2)!
+        for _ in 0..3 {
+            step_observed(&mut driver).await;
+        }
+        let mut ready = obs.current();
+        while !ready.is_ready() {
+            ready = obs.recv().await.unwrap().after.clone();
+        }
+        assert_eq!(
+            ready.scope.epoch,
+            Epoch(2),
+            "Gap + ReplaceSource must land on Epoch(2), never Epoch(3)"
+        );
+
+        owner.shutdown().await.unwrap();
+        let _ = ctrl_tx.send(());
+        driver.close().await.unwrap();
+        peer.await.unwrap();
+    }
+
+    // Part 2: Mid-stream ReplaceSource WITHOUT prior Gap (live instance token change)
+    // still retires the old epoch and advances Epoch once (Epoch(1) -> Epoch(2))!
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("midstream-replace.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+
+        let layout_state = |instance: &str| {
+            json!({
+                "version": 1,
+                "instance": instance,
+                "active": "upper",
+                "columns": [],
+                "unsupported_workspaces": []
+            })
+        };
+
+        let peer = tokio::spawn(async move {
+            let (mut stream, _) = read_json_line(&listener).await;
+            write_event(
+                &mut stream,
+                "windows",
+                json!([window("upper", "ws", 0), window("lower", "ws", 1)]),
+            )
+            .await;
+            write_event(&mut stream, "workspaces", json!([workspace("ws", "OUT")])).await;
+            write_event(&mut stream, "outputs", json!([output("OUT")])).await;
+            write_event(&mut stream, "layout-state", layout_state("inst-a")).await;
+
+            // Trigger mid-stream instance swap WITHOUT closing the socket!
+            let _ = ctrl_rx.recv().await;
+            write_event(&mut stream, "layout-state", layout_state("inst-b")).await;
+            write_event(
+                &mut stream,
+                "windows",
+                json!([window("upper", "ws", 0), window("lower", "ws", 1)]),
+            )
+            .await;
+            write_event(&mut stream, "workspaces", json!([workspace("ws", "OUT")])).await;
+            write_event(&mut stream, "outputs", json!([output("OUT")])).await;
+            let _ = ctrl_rx.recv().await;
+        });
+
+        let mut driver = UmbrielReactiveDriver::open(
+            &sock_path,
+            UmbrielReactiveOptions {
+                selection: Selection::desktop().with_layout_state(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        for _ in 0..4 {
+            step_observed(&mut driver).await;
+        }
+
+        let (owner, mut obs) = zk_umbriel::attach_winstate_stock(
+            driver.session(),
+            SourceId::new(Backend::Umbriel, "midstream-replace"),
+            zk_umbriel::Options::default(),
+        )
+        .unwrap();
+        let init = obs.recv().await.unwrap();
+        assert!(init.after.is_ready());
+        assert_eq!(init.after.scope.epoch, Epoch(1));
+
+        // Mid-stream instance swap while live/connected -> ReplacedSource retires Epoch(1) -> Epoch(2)!
+        ctrl_tx.send(()).unwrap();
+        let replaced = driver.step().await.unwrap();
+        assert!(matches!(replaced, StepOutcome::ReplacedSource(_)));
+
+        let disc = obs.recv().await.unwrap();
+        assert!(!disc.after.is_ready());
+        assert_eq!(disc.after.scope.epoch, Epoch(2));
+        assert_eq!(
+            disc.continuity,
+            Continuity::Discontinuous(LossReason::EpochChanged)
+        );
+
+        for _ in 0..3 {
+            step_observed(&mut driver).await;
+        }
+        let mut ready = obs.current();
+        while !ready.is_ready() {
+            ready = obs.recv().await.unwrap().after.clone();
+        }
+        assert_eq!(ready.scope.epoch, Epoch(2));
+
+        owner.shutdown().await.unwrap();
+        let _ = ctrl_tx.send(());
+        driver.close().await.unwrap();
+        peer.await.unwrap();
+    }
+}
