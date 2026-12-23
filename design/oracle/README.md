@@ -24,6 +24,8 @@ For the current Winstate remake, start with [what ZK should ask of Winstate](win
 
 For the long-term home of the service, [what would a Winstate resident earn beyond fan-out?](resident0.gpt63a.md) compares a raw relay, a binary translator and serving narrower questions. It proposes a Winstate-owned read service that ZK can embed, and includes a [runnable Unix socket probe](resident-probe0.gpt63a.rs).
 
+For validating stock Umbriel parity live before retiring the comparison switch, see [live passive shadow differential mode](shadow-diff0.g4n.md) (building on the landed offline `zk longcat diff` comparator).
+
 ## Deployment proposal
 
 Start with the [initial sketch](sketch0.gpt62a.md). It asks whether both controllers can share a WinState feed and what each would need from it. [Astra's deeper design](architecture0.ast62h.md) answers: **give embedded and Varlink clients the same observations; run an executing Longcat beside the native feed.** An edit can already be installed at the resident while a remote reader still sees the previous layout. Keeping Longcat's final check, command receipt and refresh in the owning process closes that particular race. It cannot lock the compositor against a later edit.
