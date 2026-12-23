@@ -23,12 +23,14 @@ impl std::error::Error for ReduceError {}
 /// Tracker/Inventory are the sole owners of typed native rows and receipts.
 /// The three latest full families are a local join, never an atomic snapshot.
 pub struct Reducer {
+    origin: PublicationOrigin,
     tracker: Tracker,
     current: Arc<DesktopCapture>,
 }
 impl Reducer {
     pub fn new(source: SourceId) -> Self {
         assert_eq!(source.backend, Backend::Umbriel);
+        let origin = PublicationOrigin::next();
         let mut initial = DesktopCapture::empty(
             Scope {
                 source,
@@ -36,8 +38,10 @@ impl Reducer {
             },
             Capabilities::READ_ONLY,
         );
+        initial.origin = origin;
         initial.outputs_status = Some(FamilyStatus::default());
         Self {
+            origin,
             tracker: Tracker::new(STOCK_FAMILIES, true),
             current: Arc::new(initial),
         }
@@ -118,6 +122,7 @@ impl Reducer {
             epoch: Epoch(native.epoch),
         };
         let mut after = DesktopCapture::empty(scope.clone(), Capabilities::READ_ONLY);
+        after.origin = self.origin;
         after.version = ObservationVersion(
             self.current
                 .version

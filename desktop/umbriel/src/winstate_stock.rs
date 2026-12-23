@@ -32,20 +32,18 @@ use crate::stock::StockSlot;
 /// stock [`DesktopCapture`] (windows, workspaces, outputs, scrolling groups,
 /// inferred axis, and stock edge eligibility).
 pub(crate) fn project_cut(
-    source_id: &SourceId,
+    origin: PublicationOrigin,
+    scope: Scope,
     winstate_source: WinstateSourceId,
-    epoch: Epoch,
     version: ObservationVersion,
     connected: bool,
     cut: &DesktopCut,
     positions: NativeFamilyPositions,
 ) -> DesktopCapture {
     let view = cut.view(winstate_source);
-    let scope = Scope {
-        source: source_id.clone(),
-        epoch,
-    };
+    let epoch = scope.epoch;
     let mut after = DesktopCapture::empty(scope.clone(), Capabilities::READ_ONLY);
+    after.origin = origin;
     after.version = version;
     after.connected = connected;
     after.windows_status = map_family_status(view.windows_health(), epoch, positions.windows);
@@ -386,6 +384,7 @@ pub fn attach_stock(
     let fallback_source = session.current_source();
     let mut follow = session.follow();
 
+    let origin = PublicationOrigin::next();
     let mut empty = DesktopCapture::empty(
         Scope {
             source: source.clone(),
@@ -393,6 +392,7 @@ pub fn attach_stock(
         },
         Capabilities::READ_ONLY,
     );
+    empty.origin = origin;
     empty.outputs_status = Some(FamilyStatus::default());
     let empty_arc = Arc::new(empty);
     let (publisher, observer) = Publisher::new(empty_arc.clone(), options.observer_capacity);
@@ -402,7 +402,7 @@ pub fn attach_stock(
     let mut seen_any_ready = false;
     let mut epoch_offset: u64 = 1;
     let mut initial_coords = (active_source, WinstateEpoch::INITIAL, Epoch(0));
-    let mut initial_token = (ObservationVersion(0), None);
+    let mut initial_token = (origin, ObservationVersion(0), None);
     let mut already_ended = false;
 
     // Synchronously process the pinned `FollowItem::Initial` (or immediate
@@ -417,9 +417,12 @@ pub fn attach_stock(
                 let positions = init_cut.native_watermarks(active_source);
                 let init_epoch = Epoch(init_ws_epoch.0.saturating_add(epoch_offset));
                 let baseline = Arc::new(project_cut(
-                    &source,
+                    origin,
+                    Scope {
+                        source: source.clone(),
+                        epoch: init_epoch,
+                    },
                     active_source,
-                    init_epoch,
                     ObservationVersion(1),
                     !init_cut.is_terminated(),
                     &init_cut,
@@ -436,6 +439,7 @@ pub fn attach_stock(
                 });
                 initial_coords = (active_source, init_ws_epoch, init_epoch);
                 initial_token = (
+                    origin,
                     baseline.version,
                     (!baseline_invalid)
                         .then(|| init_cut.admission_token())
@@ -453,7 +457,7 @@ pub fn attach_stock(
         Some(Err(end)) => {
             let reason = map_follow_end(&end);
             let after = make_stale_capture(&current, &source, current.scope.epoch, reason.clone());
-            initial_token = (after.version, None);
+            initial_token = (origin, after.version, None);
             let mut update = DesktopUpdate::new(
                 current,
                 after.clone(),
@@ -469,11 +473,13 @@ pub fn attach_stock(
 
     let (token_tx, token_rx) = watch::channel(initial_token);
     let edge = Some(crate::edge::Factory {
+        origin,
         endpoint,
         current: publisher.watch(),
         options: options.native.io,
         serial: Arc::new(tokio::sync::Semaphore::new(1)),
         source_admission: Some(crate::edge::SourceAdmission {
+            origin,
             handle: admission,
             latest: token_rx,
         }),
@@ -511,7 +517,7 @@ pub fn attach_stock(
                                     reason.clone(),
                                 );
                                 let _ = coord_tx.send((active_source, delta.epoch, next_epoch));
-                                token_tx.send_replace((after.version, None));
+                                token_tx.send_replace((origin, after.version, None));
                                 let mut update = DesktopUpdate::new(
                                     current.clone(),
                                     after.clone(),
@@ -536,7 +542,7 @@ pub fn attach_stock(
                                     WinstateEpoch::INITIAL,
                                     next_epoch,
                                 ));
-                                token_tx.send_replace((after.version, None));
+                                token_tx.send_replace((origin, after.version, None));
                                 let mut update = DesktopUpdate::new(
                                     current.clone(),
                                     after.clone(),
@@ -582,9 +588,12 @@ pub fn attach_stock(
                             .expect("observation version exhausted"),
                     );
                     let after = Arc::new(project_cut(
-                        &source,
+                        origin,
+                        Scope {
+                            source: source.clone(),
+                            epoch,
+                        },
                         active_source,
-                        epoch,
                         next_version,
                         true,
                         &receipt.after,
@@ -601,6 +610,7 @@ pub fn attach_stock(
                     });
                     let _ = coord_tx.send((active_source, delta.epoch, epoch));
                     token_tx.send_replace((
+                        origin,
                         after.version,
                         (!was_invalid)
                             .then(|| receipt.after.admission_token())
@@ -632,7 +642,7 @@ pub fn attach_stock(
             }
         };
         let after = make_stale_capture(&current, &source, current.scope.epoch, reason.clone());
-        token_tx.send_replace((after.version, None));
+        token_tx.send_replace((origin, after.version, None));
         let mut update = DesktopUpdate::new(
             current,
             after,

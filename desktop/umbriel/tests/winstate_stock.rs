@@ -791,3 +791,282 @@ async fn winstate_stock_matches_legacy_eligibility_and_readiness_across_all_adve
     driver.close().await.unwrap();
     peer.abort();
 }
+
+#[tokio::test]
+async fn warm_reattach_on_same_driver_rejects_old_plain_and_frozen_requests_with_zero_wire_bytes() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use winstate_umbriel::{
+        model::Selection,
+        reactive::{UmbrielReactiveDriver, UmbrielReactiveOptions},
+    };
+    use zk_umbriel::{edge::Transmission, geometry::FrozenGeometry};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock_path = dir.path().join("warm-reattach-origin.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let (frame_tx, mut frame_rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    let wire_actions = Arc::new(AtomicUsize::new(0));
+    let wire_actions_srv = Arc::clone(&wire_actions);
+
+    let pair = || json!([window("upper", "ws", 0), window("lower", "ws", 1)]);
+    let initial_windows = pair();
+
+    let peer = tokio::spawn(async move {
+        let (mut sub_stream, first) = read_json_line(&listener).await;
+        assert_eq!(first["cmd"], "subscribe");
+        write_event(&mut sub_stream, "windows", initial_windows).await;
+        write_event(&mut sub_stream, "workspaces", json!([workspace("ws", "OUT")])).await;
+        write_event(&mut sub_stream, "outputs", json!([output("OUT")])).await;
+
+        loop {
+            tokio::select! {
+                Some(data) = frame_rx.recv() => {
+                    write_event(&mut sub_stream, "windows", data).await;
+                }
+                (mut client, q) = read_json_line(&listener) => {
+                    if q["window"] == "zk-qualified-edge-check\0" {
+                        client
+                            .write_all(format!("{}\n", json!({"err":"unknown window: zk-qualified-edge-check\0"})).as_bytes())
+                            .await
+                            .unwrap();
+                    } else {
+                        wire_actions_srv.fetch_add(1, Ordering::SeqCst);
+                        client
+                            .write_all(format!("{}\n", json!({"ok":null})).as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                }
+            }
+        }
+    });
+
+    let mut driver = UmbrielReactiveDriver::open(
+        &sock_path,
+        UmbrielReactiveOptions {
+            selection: Selection::desktop(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    for _ in 0..3 {
+        step_observed(&mut driver).await;
+    }
+
+    // Attachment 1 at cut 4: save both frozen CompiledEdge and plain RelativeEdgeRequest.
+    let (owner1, obs1) = zk_umbriel::attach_winstate_stock(
+        driver.session(),
+        SourceId::new(Backend::Umbriel, "longcat"),
+        zk_umbriel::Options::default(),
+    )
+    .unwrap();
+    let old = obs1.current();
+    assert_eq!(old.version, ObservationVersion(1));
+    let old_model = FrozenGeometry::acquire(&old, old.groups.keys().next().unwrap(), 2).unwrap();
+    let saved = old_model.compile(&old, 0, 12.0).unwrap();
+    let plain = request(&old, -0.1);
+    owner1.shutdown().await.unwrap();
+
+    // Advance driver across remove + restore of `lower` to cut 6.
+    for data in [json!([window("upper", "ws", 0)]), pair()] {
+        frame_tx.send(data).unwrap();
+        step_observed(&mut driver).await;
+    }
+
+    // Attachment 2 at cut 6 under the exact same caller-chosen SourceId.
+    let (owner2, obs2) = zk_umbriel::attach_winstate_stock(
+        driver.session(),
+        SourceId::new(Backend::Umbriel, "longcat"),
+        zk_umbriel::Options::default(),
+    )
+    .unwrap();
+    let new = obs2.current();
+    assert_eq!(new.scope, old.scope);
+    assert_eq!(new.version, ObservationVersion(1));
+    assert_ne!(new.origin, old.origin);
+
+    // Old FrozenGeometry cannot even compile against the new attachment's capture.
+    assert!(old_model.compile(&new, 0, 12.0).is_err());
+
+    let act = owner2.edge_actuator().await.unwrap();
+    assert_eq!(wire_actions.load(Ordering::SeqCst), 0);
+
+    // Old frozen plan -> Unsent, ZERO wire bytes.
+    let frozen_out = act.execute_frozen(saved.clone()).await;
+    assert!(
+        matches!(frozen_out, Transmission::Unsent(_)),
+        "expected Unsent for old frozen edge, got {frozen_out:?}"
+    );
+    assert_eq!(wire_actions.load(Ordering::SeqCst), 0);
+
+    // Even overwriting request.origin on a saved CompiledEdge cannot bypass FrozenAuthority.
+    let mut tampered = saved;
+    tampered.request.origin = new.origin;
+    let tampered_out = act.execute_frozen(tampered).await;
+    assert!(
+        matches!(tampered_out, Transmission::Unsent(_)),
+        "expected Unsent for tampered frozen edge, got {tampered_out:?}"
+    );
+    assert_eq!(wire_actions.load(Ordering::SeqCst), 0);
+
+    // Old plain request -> Unsent, ZERO wire bytes.
+    let plain_out = act.execute(plain).await;
+    assert!(
+        matches!(plain_out, Transmission::Unsent(_)),
+        "expected Unsent for old plain request, got {plain_out:?}"
+    );
+    assert_eq!(wire_actions.load(Ordering::SeqCst), 0);
+
+    // Fresh control request from Attachment 2 -> Handled, 1 real wire action.
+    let fresh_out = act.execute(request(&new, -0.1)).await;
+    assert_eq!(fresh_out, Transmission::Handled);
+    assert_eq!(wire_actions.load(Ordering::SeqCst), 1);
+
+    owner2.shutdown().await.unwrap();
+    driver.close().await.unwrap();
+    peer.abort();
+}
+
+#[tokio::test]
+async fn different_driver_sessions_at_identical_cut_reject_foreign_plain_and_frozen_requests() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use winstate_umbriel::{
+        model::Selection,
+        reactive::{UmbrielReactiveDriver, UmbrielReactiveOptions},
+    };
+    use zk_umbriel::{edge::Transmission, geometry::FrozenGeometry};
+
+    let dir = tempfile::tempdir().unwrap();
+    let spawn_session = |name: &str| {
+        let sock_path = dir.path().join(format!("{name}.sock"));
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let wire_actions = Arc::new(AtomicUsize::new(0));
+        let wire_actions_srv = Arc::clone(&wire_actions);
+        let peer = tokio::spawn(async move {
+            let (mut sub_stream, first) = read_json_line(&listener).await;
+            assert_eq!(first["cmd"], "subscribe");
+            write_event(
+                &mut sub_stream,
+                "windows",
+                json!([window("upper", "ws", 0), window("lower", "ws", 1)]),
+            )
+            .await;
+            write_event(&mut sub_stream, "workspaces", json!([workspace("ws", "OUT")])).await;
+            write_event(&mut sub_stream, "outputs", json!([output("OUT")])).await;
+
+            loop {
+                let (mut client, q) = read_json_line(&listener).await;
+                if q["window"] == "zk-qualified-edge-check\0" {
+                    client
+                        .write_all(
+                            format!(
+                                "{}\n",
+                                json!({"err":"unknown window: zk-qualified-edge-check\0"})
+                            )
+                            .as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                } else {
+                    wire_actions_srv.fetch_add(1, Ordering::SeqCst);
+                    client
+                        .write_all(format!("{}\n", json!({"ok":null})).as_bytes())
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        (sock_path, wire_actions, peer)
+    };
+
+    let (sock_a, wire_a, peer_a) = spawn_session("session-a");
+    let (sock_b, wire_b, peer_b) = spawn_session("session-b");
+
+    let mut driver_a = UmbrielReactiveDriver::open(
+        &sock_a,
+        UmbrielReactiveOptions {
+            selection: Selection::desktop(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut driver_b = UmbrielReactiveDriver::open(
+        &sock_b,
+        UmbrielReactiveOptions {
+            selection: Selection::desktop(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    for _ in 0..3 {
+        step_observed(&mut driver_a).await;
+        step_observed(&mut driver_b).await;
+    }
+
+    // Identical cut sequence, SourceId, Epoch, ObservationVersion, and window/workspace/output data.
+    assert_eq!(driver_a.cut().seq(), driver_b.cut().seq());
+
+    let (owner_a, obs_a) = zk_umbriel::attach_winstate_stock(
+        driver_a.session(),
+        SourceId::new(Backend::Umbriel, "longcat"),
+        zk_umbriel::Options::default(),
+    )
+    .unwrap();
+    let (owner_b, obs_b) = zk_umbriel::attach_winstate_stock(
+        driver_b.session(),
+        SourceId::new(Backend::Umbriel, "longcat"),
+        zk_umbriel::Options::default(),
+    )
+    .unwrap();
+
+    let cap_a = obs_a.current();
+    let cap_b = obs_b.current();
+    assert_eq!(cap_a.scope, cap_b.scope);
+    assert_eq!(cap_a.version, cap_b.version);
+    assert_eq!(cap_a.windows, cap_b.windows);
+    assert_eq!(cap_a.workspaces, cap_b.workspaces);
+    assert_eq!(cap_a.outputs, cap_b.outputs);
+    assert_ne!(cap_a.origin, cap_b.origin);
+
+    let model_a = FrozenGeometry::acquire(&cap_a, cap_a.groups.keys().next().unwrap(), 2).unwrap();
+    let saved_a = model_a.compile(&cap_a, 0, 12.0).unwrap();
+    let plain_a = request(&cap_a, -0.1);
+
+    let act_b = owner_b.edge_actuator().await.unwrap();
+
+    // Foreign frozen & plain requests from Session A are refused on Session B with ZERO wire bytes.
+    let frozen_out = act_b.execute_frozen(saved_a).await;
+    assert!(
+        matches!(frozen_out, Transmission::Unsent(_)),
+        "expected Unsent for foreign frozen request, got {frozen_out:?}"
+    );
+    let plain_out = act_b.execute(plain_a).await;
+    assert!(
+        matches!(plain_out, Transmission::Unsent(_)),
+        "expected Unsent for foreign plain request, got {plain_out:?}"
+    );
+    assert_eq!(wire_a.load(Ordering::SeqCst), 0);
+    assert_eq!(wire_b.load(Ordering::SeqCst), 0);
+
+    // Fresh request from Session B executes normally (1 wire action on Session B, 0 on Session A).
+    let fresh_b = act_b.execute(request(&cap_b, -0.1)).await;
+    assert_eq!(fresh_b, Transmission::Handled);
+    assert_eq!(wire_a.load(Ordering::SeqCst), 0);
+    assert_eq!(wire_b.load(Ordering::SeqCst), 1);
+
+    owner_a.shutdown().await.unwrap();
+    owner_b.shutdown().await.unwrap();
+    driver_a.close().await.unwrap();
+    driver_b.close().await.unwrap();
+    peer_a.abort();
+    peer_b.abort();
+}

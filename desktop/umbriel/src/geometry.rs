@@ -53,6 +53,7 @@ pub enum TimerAction {
 
 #[derive(Clone, Debug)]
 struct Context {
+    origin: PublicationOrigin,
     group: GroupKey,
     members: Vec<WindowKey>,
     axis: Axis,
@@ -71,12 +72,19 @@ pub struct FrozenAuthority {
 }
 
 impl FrozenAuthority {
+    #[inline]
+    pub(crate) fn matches_origin(&self, origin: PublicationOrigin) -> bool {
+        self.context.origin == origin
+    }
+
     pub(crate) fn validates(
         &self,
         capture: &DesktopCapture,
         request: &RelativeEdgeRequest,
     ) -> bool {
-        request.group == self.context.group
+        request.origin == self.context.origin
+            && capture.origin == self.context.origin
+            && request.group == self.context.group
             && request.axis == self.context.axis
             && request.basis == self.version
             && capture.version == self.version
@@ -162,6 +170,7 @@ impl FrozenGeometry {
             .ok_or("missing output")?
             .clone();
         let context = Context {
+            origin: capture.origin,
             group: key.clone(),
             members: group.members.clone(),
             axis,
@@ -298,6 +307,7 @@ impl FrozenGeometry {
             .copysign(travel);
         let fraction = (travel / scale).clamp(-0.9, 0.9);
         let request = RelativeEdgeRequest {
+            origin: capture.origin,
             group: self.context.group.clone(),
             target: self.context.members[boundary].clone(),
             following: self.context.members[boundary + 1].clone(),
@@ -332,6 +342,7 @@ impl FrozenGeometry {
         self.clock(now_ms)?;
         if !self.valid
             || edge.before != self.current
+            || edge.authority.context.origin != self.context.origin
             || edge.authority.context.group != self.context.group
             || self.pending.as_ref().is_some_and(|p| !p.response)
             || self.owned.is_some_and(|old| {
@@ -526,6 +537,7 @@ impl Context {
     fn validate(&self, c: &DesktopCapture, tolerance: f64) -> Result<(), String> {
         let group = c.groups.get(&self.group).ok_or("group retired")?;
         if !c.is_ready()
+            || c.origin != self.origin
             || c.scope.source.backend != Backend::Umbriel
             || self.group.workspace.scope != c.scope
             || c.control_status.is_some()

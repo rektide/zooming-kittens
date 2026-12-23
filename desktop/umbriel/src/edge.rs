@@ -29,8 +29,10 @@ impl std::error::Error for AdmissionError {}
 
 #[derive(Clone)]
 pub(crate) struct SourceAdmission {
+    pub origin: PublicationOrigin,
     pub handle: winstate_reactive::AdmissionHandle,
     pub latest: watch::Receiver<(
+        PublicationOrigin,
         ObservationVersion,
         Option<winstate_reactive::AdmissionToken>,
     )>,
@@ -42,9 +44,16 @@ impl SourceAdmission {
         self.handle.is_live()
     }
 
-    pub fn token_for(&self, basis: ObservationVersion) -> Option<winstate_reactive::AdmissionToken> {
-        let (version, token) = *self.latest.borrow();
-        if version == basis {
+    pub fn token_for(
+        &self,
+        origin: PublicationOrigin,
+        basis: ObservationVersion,
+    ) -> Option<winstate_reactive::AdmissionToken> {
+        if !origin.is_bound() || origin != self.origin {
+            return None;
+        }
+        let (latest_origin, version, token) = *self.latest.borrow();
+        if latest_origin == origin && version == basis {
             token.filter(|&t| self.handle.is_current(t))
         } else {
             None
@@ -54,6 +63,7 @@ impl SourceAdmission {
 
 #[derive(Clone)]
 pub(crate) struct Factory {
+    pub origin: PublicationOrigin,
     pub endpoint: Endpoint,
     pub current: watch::Receiver<Arc<DesktopCapture>>,
     pub options: Options,
@@ -66,12 +76,14 @@ impl Factory {
             .serial
             .try_acquire()
             .map_err(|_| AdmissionError::Busy)?;
-        if self
-            .source_admission
-            .as_ref()
-            .is_some_and(|guard| !guard.is_live())
+        if !self.origin.is_bound()
+            || self
+                .source_admission
+                .as_ref()
+                .is_some_and(|guard| !guard.is_live() || guard.origin != self.origin)
             || self.current.has_changed().is_err()
             || !self.current.borrow().is_ready()
+            || self.current.borrow().origin != self.origin
         {
             return Err(AdmissionError::Unavailable);
         }
@@ -105,6 +117,7 @@ impl Factory {
             return Err(AdmissionError::Unavailable);
         }
         Ok(EdgeActuator {
+            origin: self.origin,
             endpoint: self.endpoint.clone(),
             current: self.current.clone(),
             options: self.options.clone(),
@@ -114,13 +127,15 @@ impl Factory {
         })
     }
     fn live_scope(&self, scope: &Scope) -> bool {
-        self.source_admission
-            .as_ref()
-            .is_none_or(SourceAdmission::is_live)
+        self.origin.is_bound()
+            && self
+                .source_admission
+                .as_ref()
+                .is_none_or(|guard| guard.is_live() && guard.origin == self.origin)
             && self.current.has_changed().is_ok()
             && {
                 let capture = self.current.borrow();
-                capture.is_ready() && &capture.scope == scope
+                capture.is_ready() && capture.origin == self.origin && &capture.scope == scope
             }
     }
 }
@@ -155,6 +170,7 @@ fn prepare_inner(
 ) -> Result<QualifiedSizing, String> {
     if !capture.is_ready()
         || capture.scope.source.backend != Backend::Umbriel
+        || request.origin != capture.origin
         || request.group.workspace.scope != capture.scope
         || request.target.scope != capture.scope
         || request.following.scope != capture.scope
@@ -201,6 +217,7 @@ pub enum Transmission {
 /// retaining this handle cannot prolong source ownership or replay an old delta.
 #[derive(Clone)]
 pub struct EdgeActuator {
+    origin: PublicationOrigin,
     endpoint: Endpoint,
     current: watch::Receiver<Arc<DesktopCapture>>,
     options: Options,
@@ -236,8 +253,19 @@ impl EdgeActuator {
         let Ok(_permit) = self.serial.try_acquire() else {
             return Transmission::Unsent("edge actuator busy".into());
         };
+        if !self.origin.is_bound()
+            || !request.origin.is_bound()
+            || request.origin != self.origin
+            || authority
+                .as_ref()
+                .is_some_and(|auth| !auth.matches_origin(self.origin))
+        {
+            return Transmission::Unsent(
+                "edge request does not belong to this source attachment".into(),
+            );
+        }
         let pinned_source = match &self.source_admission {
-            Some(guard) => match guard.token_for(request.basis) {
+            Some(guard) => match guard.token_for(request.origin, request.basis) {
                 Some(token) => Some((guard.handle.clone(), token)),
                 None => {
                     return Transmission::Unsent(
@@ -260,14 +288,21 @@ impl EdgeActuator {
             .endpoint
             .request_if(action.request(), &self.options, || {
                 check_count += 1;
+                let origin_ok = self.origin.is_bound()
+                    && request.origin == self.origin
+                    && authority
+                        .as_ref()
+                        .is_none_or(|auth| auth.matches_origin(self.origin));
                 let source_ok = pinned_source
                     .as_ref()
                     .is_none_or(|(handle, token)| handle.is_current(*token));
-                let ok = source_ok
+                let ok = origin_ok
+                    && source_ok
                     && self.current.has_changed().is_ok()
                     && {
                         let capture = self.current.borrow();
                         capture.is_ready()
+                            && capture.origin == self.origin
                             && capture.scope == self.scope
                             && capture.version == request.basis
                             && compile(&capture).is_ok()
@@ -355,6 +390,7 @@ mod admission_tests {
     fn make_edge_req(c: &DesktopCapture) -> RelativeEdgeRequest {
         let g = c.groups.values().next().unwrap();
         RelativeEdgeRequest {
+            origin: c.origin,
             group: g.key.clone(),
             target: g.members[0].clone(),
             following: g.members[1].clone(),

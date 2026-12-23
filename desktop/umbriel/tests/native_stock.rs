@@ -69,6 +69,7 @@ async fn real_stock_observation_probe_and_relative_edge_preserve_unrelated_focus
     let following = group.members[1].clone();
     let before_position = capture.windows[&following].geometry.target_position;
     let request = RelativeEdgeRequest {
+        origin: capture.origin,
         group: group.key.clone(),
         target: group.members[0].clone(),
         following: following.clone(),

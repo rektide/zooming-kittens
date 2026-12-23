@@ -238,8 +238,10 @@ pub async fn subscribe(
         .subscribe(crate::reducer::STOCK_FAMILIES, options.native)
         .await?;
     let mut reducer = Reducer::new(source);
+    let origin = reducer.capture().origin;
     let (publisher, observer) = Publisher::new(reducer.capture(), options.observer_capacity);
     let edge = Some(crate::edge::Factory {
+        origin,
         endpoint,
         current: publisher.watch(),
         options: edge_options,
@@ -329,6 +331,7 @@ pub async fn subscribe_layout(
         other => umbriel_client::Error::Remote(other.to_string()),
     })?;
 
+    let origin = PublicationOrigin::next();
     let mut initial = DesktopCapture::empty(
         Scope {
             source: source.clone(),
@@ -336,6 +339,7 @@ pub async fn subscribe_layout(
         },
         Capabilities::READ_ONLY,
     );
+    initial.origin = origin;
     initial.control_status = Some(FamilyStatus::default());
     let mut current = Arc::new(initial);
     let (publisher, observer) = Publisher::new(current.clone(), options.observer_capacity);
@@ -378,6 +382,7 @@ pub async fn subscribe_layout(
                             exact_restore: true,
                         },
                     );
+                    after.origin = origin;
                     after.version.0 = current.version.0 + 1;
                     after.connected = true;
                     after.control_status = Some(FamilyStatus {

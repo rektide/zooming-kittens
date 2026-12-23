@@ -3,7 +3,10 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use tokio::sync::{broadcast, watch};
 
@@ -68,6 +71,34 @@ pub struct OutputKey {
 pub struct GroupKey {
     pub workspace: WorkspaceKey,
     pub position: NativeId,
+}
+
+/// Opaque process-unique identity of one live adapter/attachment run.
+/// Distinguishes captures and requests across warm reattachments or separate
+/// driver sessions even when they share a caller-chosen `SourceId`, `Epoch`,
+/// and local `ObservationVersion`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PublicationOrigin(u64);
+
+impl PublicationOrigin {
+    /// Unbound origin used by synthetic captures (`DesktopCapture::empty`)
+    /// before a live adapter run binds them. Live actuators reject unbound
+    /// requests.
+    pub const UNBOUND: Self = Self(0);
+
+    /// Mints a fresh process-unique origin for a live adapter/attachment run.
+    pub fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        assert!(id != 0, "publication origin exhausted");
+        Self(id)
+    }
+
+    /// Returns `true` when bound to a live adapter/attachment run.
+    #[inline]
+    pub const fn is_bound(self) -> bool {
+        self.0 != 0
+    }
 }
 
 /// Adapter-local observation order, never a server revision or resume token.
@@ -342,6 +373,7 @@ pub struct GroupAllocationRequest {
 /// tiledArea, not a pixel count, workarea fraction guarantee, or solver share.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RelativeEdgeRequest {
+    pub origin: PublicationOrigin,
     pub group: GroupKey,
     pub target: WindowKey,
     pub following: WindowKey,
@@ -363,6 +395,7 @@ impl Capabilities {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DesktopCapture {
+    pub origin: PublicationOrigin,
     pub scope: Scope,
     pub version: ObservationVersion,
     pub connected: bool,
@@ -388,6 +421,7 @@ pub struct DesktopCapture {
 impl DesktopCapture {
     pub fn empty(scope: Scope, capabilities: Capabilities) -> Self {
         Self {
+            origin: PublicationOrigin::UNBOUND,
             scope,
             version: ObservationVersion(0),
             connected: true,
@@ -443,6 +477,7 @@ impl Impact {
         let mut impact = Self {
             focus_changed: before.active_window != after.active_window,
             health_changed: before.connected != after.connected
+                || before.origin != after.origin
                 || before.scope != after.scope
                 || before.windows_status.health != after.windows_status.health
                 || before.workspaces_status.health != after.workspaces_status.health

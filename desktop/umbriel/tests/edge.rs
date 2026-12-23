@@ -278,3 +278,72 @@ async fn no_reply_or_invalid_reply_is_possibly_sent_not_permission_to_replay() {
         peer.await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn separate_legacy_subscriptions_cannot_borrow_each_others_requests() {
+    use zk_umbriel::geometry::FrozenGeometry;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path_a = dir.path().join("stock-a.sock");
+    let path_b = dir.path().join("stock-b.sock");
+    let listener_a = UnixListener::bind(&path_a).unwrap();
+    let listener_b = UnixListener::bind(&path_b).unwrap();
+
+    let peer_a = tokio::spawn(async move {
+        let _subscription = initial(&listener_a).await;
+        assert!(
+            timeout(Duration::from_millis(80), listener_a.accept())
+                .await
+                .is_err(),
+            "session A must receive zero action connections"
+        );
+    });
+    let peer_b = tokio::spawn(async move {
+        let _subscription = initial(&listener_b).await;
+        probes(&listener_b).await;
+        let (socket, command) = read_request(&listener_b).await;
+        assert_eq!(
+            command,
+            json!({"cmd":"action","action":"window-modify-height-down","delta":-0.1,"window":"upper"})
+        );
+        reply(socket, json!({"ok":null})).await;
+        assert!(
+            timeout(Duration::from_millis(40), listener_b.accept())
+                .await
+                .is_err(),
+            "only the single fresh request may be transmitted"
+        );
+    });
+
+    let (source_a, obs_a) = client(&path_a, Options::default()).await;
+    let (source_b, obs_b) = client(&path_b, Options::default()).await;
+
+    let cap_a = obs_a.current();
+    let cap_b = obs_b.current();
+    assert_eq!(cap_a.scope, cap_b.scope);
+    assert_eq!(cap_a.version, cap_b.version);
+    assert_ne!(cap_a.origin, cap_b.origin);
+
+    let model_a = FrozenGeometry::acquire(&cap_a, cap_a.groups.keys().next().unwrap(), 2).unwrap();
+    let saved_a = model_a.compile(&cap_a, 0, 12.0).unwrap();
+    let plain_a = request(&cap_a, -0.1);
+
+    let actuator_b = source_b.edge_actuator().await.unwrap();
+    assert!(matches!(
+        actuator_b.execute_frozen(saved_a).await,
+        Transmission::Unsent(_)
+    ));
+    assert!(matches!(
+        actuator_b.execute(plain_a).await,
+        Transmission::Unsent(_)
+    ));
+    assert_eq!(
+        actuator_b.execute(request(&cap_b, -0.1)).await,
+        Transmission::Handled
+    );
+
+    source_a.shutdown().await.unwrap();
+    source_b.shutdown().await.unwrap();
+    peer_a.await.unwrap();
+    peer_b.await.unwrap();
+}

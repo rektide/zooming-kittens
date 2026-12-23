@@ -78,6 +78,7 @@ impl Harness {
 pub fn request(c: &DesktopCapture, fraction: f64) -> RelativeEdgeRequest {
     let g = c.groups.values().next().unwrap();
     RelativeEdgeRequest {
+        origin: c.origin,
         group: g.key.clone(),
         target: g.members[0].clone(),
         following: g.members[1].clone(),
