@@ -676,6 +676,10 @@ fn make_stale_capture(
     if let Some(out) = after.outputs_status.as_mut() {
         out.stale(reason);
     }
+    after.capabilities.relative_edge_by_id = false;
+    for group in after.groups.values_mut() {
+        group.edge_eligibility = EdgeEligibility::FamilyUnavailable;
+    }
     Arc::new(after)
 }
 
