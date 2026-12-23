@@ -153,3 +153,149 @@ fn pixel_tolerance_does_not_turn_policy_floor_violation_into_convergence() {
         })
     );
 }
+
+#[test]
+fn sub_tolerance_residuals_still_resolve_out_of_tolerance_interior_member() {
+    let goal = goal(&[82, 90, 400], &[60, 60, 60]);
+    let step = select_edge(&goal, &[81., 93., 398.], None);
+    assert_eq!(
+        step,
+        EdgeSelection::Step(EdgeStep {
+            boundary: 1,
+            travel: -2.,
+        })
+    );
+    assert_eq!(
+        select_edge(&goal, &[81., 91., 400.], None),
+        EdgeSelection::PositionsMatch
+    );
+}
+
+#[test]
+fn sub_tolerance_fallback_respects_blocked_edges_bounds_and_converges_without_oscillation() {
+    let mut g = goal(&[82, 90, 400], &[60, 60, 60]);
+    let estimates = [81., 93., 398.];
+
+    // Blocking boundary 1 falls back to boundary 0 (+1.0 -> [82, 92, 398]).
+    let mut attempt = FeedbackAttempt {
+        goal: g.clone(),
+        commands: vec![EdgeEvidence {
+            key: CommandKey {
+                attempt: 1,
+                sequence: 1,
+            },
+            intent: EdgeIntent {
+                basis_version: 1,
+                boundary: 1,
+                travel: -2.,
+            },
+            created_at_ms: 0,
+            outcome: Some(zk_longcat::CommandOutcome::Handled),
+            response: Some(EdgeResponse {
+                observed_version: 1,
+                kind: ResponseKind::Blocked {
+                    reason: "native clamp".into(),
+                },
+            }),
+            response_estimates: Some([93., 398.]),
+        }],
+        stopping: None,
+        result: None,
+    };
+    assert_eq!(
+        select_edge(&g, &estimates, Some(&attempt)),
+        EdgeSelection::Step(EdgeStep {
+            boundary: 0,
+            travel: 1.,
+        })
+    );
+    assert_eq!(
+        select_edge(&g, &[82., 92., 398.], Some(&attempt)),
+        EdgeSelection::PositionsMatch
+    );
+
+    // Blocking both boundaries refuses instead of retrying blocked directions.
+    attempt.commands.push(EdgeEvidence {
+        key: CommandKey {
+            attempt: 1,
+            sequence: 2,
+        },
+        intent: EdgeIntent {
+            basis_version: 1,
+            boundary: 0,
+            travel: 1.,
+        },
+        created_at_ms: 0,
+        outcome: Some(zk_longcat::CommandOutcome::Handled),
+        response: Some(EdgeResponse {
+            observed_version: 1,
+            kind: ResponseKind::Blocked {
+                reason: "native clamp".into(),
+            },
+        }),
+        response_estimates: Some([81., 93.]),
+    });
+    assert!(matches!(
+        select_edge(&g, &estimates, Some(&attempt)),
+        EdgeSelection::Limited { .. }
+    ));
+
+    // Donor minimum bound (no slack on middle member) refuses both sub-tolerance moves.
+    g.inputs.members[1].minimum_extent = 93;
+    assert!(matches!(
+        select_edge(&g, &estimates, None),
+        EdgeSelection::Limited { .. }
+    ));
+
+    // Recipient maximum bound caps boundary 1 and refuses when both recipients are full.
+    g.inputs.members[1].minimum_extent = 60;
+    g.inputs.members[2].maximum_extent = Some(398);
+    assert_eq!(
+        select_edge(&g, &estimates, None),
+        EdgeSelection::Step(EdgeStep {
+            boundary: 0,
+            travel: 1.,
+        })
+    );
+    g.inputs.members[0].maximum_extent = Some(81);
+    assert!(matches!(
+        select_edge(&g, &estimates, None),
+        EdgeSelection::Limited { .. }
+    ));
+
+    // Unhelpful sub-tolerance moves must not fire when the real boundary is blocked.
+    let g4 = goal(&[400, 100, 100, 300], &[60, 60, 60, 60]);
+    let blocked_b2 = FeedbackAttempt {
+        goal: g4.clone(),
+        commands: vec![EdgeEvidence {
+            key: CommandKey {
+                attempt: 1,
+                sequence: 1,
+            },
+            intent: EdgeIntent {
+                basis_version: 1,
+                boundary: 2,
+                travel: -100.,
+            },
+            created_at_ms: 0,
+            outcome: Some(zk_longcat::CommandOutcome::Handled),
+            response: Some(EdgeResponse {
+                observed_version: 1,
+                kind: ResponseKind::Blocked {
+                    reason: "native clamp".into(),
+                },
+            }),
+            response_estimates: Some([198., 200.]),
+        }],
+        stopping: None,
+        result: None,
+    };
+    assert!(matches!(
+        select_edge(&g4, &[401., 101., 198., 200.], Some(&blocked_b2)),
+        EdgeSelection::Limited { .. }
+    ));
+
+    // Multi-member interior tolerance violations converge monotonically without oscillation.
+    let steps = simulate(vec![198., 203., 197., 202.], &[200, 200, 200, 200]);
+    assert!(!steps.is_empty() && steps.len() <= 3);
+}
