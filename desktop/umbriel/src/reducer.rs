@@ -1,10 +1,12 @@
 use kubeless_view_impact::affected_roots_with;
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use umbriel_client::Observation;
 use umbriel_protocol::envelope::Family;
 use umbriel_state::inventory::Status;
 use umbriel_tracking::{Tracker, Update};
 use zk_desktop::*;
+
+use crate::stock::StockSlot;
 
 pub(crate) const STOCK_FAMILIES: &[Family] =
     &[Family::Windows, Family::Workspaces, Family::Outputs];
@@ -130,6 +132,7 @@ impl Reducer {
         let window_scope = family_scope(&scope, native.windows.status);
         let workspace_scope = family_scope(&scope, native.workspaces.status);
         let output_scope = family_scope(&scope, native.outputs.status);
+        let mut slots = BTreeMap::new();
         after.windows =
             native
                 .windows
@@ -147,15 +150,9 @@ impl Reducer {
                     } else {
                         Placement::Unknown
                     };
-                    let group = workspace
-                        .clone()
-                        .zip(w.column)
-                        .zip(w.row)
-                        .filter(|((_, column), row)| *column >= 0 && *row >= 0)
-                        .map(|((workspace, column), _)| GroupKey {
-                            workspace,
-                            position: NativeId::Number(column as u64),
-                        });
+                    let stock_slot = StockSlot::from_i32(w.column, w.row);
+                    let group = stock_slot.group_key(workspace.as_ref());
+                    slots.insert(key.clone(), stock_slot);
                     (
                         key.clone(),
                         WindowView {
@@ -272,7 +269,7 @@ impl Reducer {
                 )
             })
             .collect();
-        crate::stock::project_groups(&mut after, &native.windows);
+        crate::stock::project_groups(&mut after, &slots);
         let after = Arc::new(after);
         let update = DesktopUpdate::new(self.current.clone(), after.clone(), continuity);
         self.current = after;

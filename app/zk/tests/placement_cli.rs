@@ -591,3 +591,168 @@ fn resident_oracle_rejects_destination_workspace_retirement_and_reappearance_acr
         std::io::ErrorKind::WouldBlock
     );
 }
+
+#[test]
+fn omitted_slot_float_source_preview_and_post_ack_extra_float_are_refused() {
+    let source = window("source", 1, true);
+    let anchor = window("anchor", 0, false);
+    let mut source_after = window("source", 0, true);
+    source_after["row"] = json!(1);
+    source_after["y"] = json!(300);
+
+    // 1. Floating source omitting both `column` and `row`: refused in `--oneshot --dry-run`
+    //    preview (must NOT offer `tile`), zero actions sent.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = listener(dir.path());
+        let mut client = ChildGuard(
+            cmd(dir.path(), "place")
+                .args(["--oneshot", "--dry-run", "anchor"])
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut omitted_float = window("source", 0, true);
+        omitted_float["floating"] = json!(true);
+        omitted_float.as_object_mut().unwrap().remove("column");
+        omitted_float.as_object_mut().unwrap().remove("row");
+        for (q, value) in [
+            ("workspaces", workspace()),
+            ("windows", json!([omitted_float, anchor])),
+        ] {
+            writeln!(request(&sock, json!({"cmd":q})), "{}", json!({"ok":value})).unwrap();
+        }
+        assert!(!client.0.wait().unwrap().success());
+        let message = std::io::read_to_string(client.0.stderr.take().unwrap()).unwrap();
+        assert!(
+            message.contains("omitted slot coordinates"),
+            "expected omitted float slot refusal in preview, got: {message}"
+        );
+        assert_eq!(
+            sock.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    let mut omitted_extra_float = window("extra_float", 0, false);
+    omitted_extra_float["floating"] = json!(true);
+    omitted_extra_float.as_object_mut().unwrap().remove("column");
+    omitted_extra_float.as_object_mut().unwrap().remove("row");
+
+    let before = json!([source, anchor]);
+    let after_with_omitted_float = json!([anchor, source_after, omitted_extra_float]);
+
+    // 2. Post-ack extra float omitting both `column` and `row` on destination workspace
+    //    fails verification in `--oneshot` mode (never yields `placed`), zero second actions.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = listener(dir.path());
+        let mut client = ChildGuard(
+            cmd(dir.path(), "place")
+                .args(["--oneshot", "anchor"])
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        for (q, value) in [
+            ("workspaces", workspace()),
+            ("windows", before.clone()),
+            ("windows", before.clone()),
+            ("focused-window", source.clone()),
+        ] {
+            writeln!(request(&sock, json!({"cmd":q})), "{}", json!({"ok":value})).unwrap();
+        }
+        writeln!(
+            request(&sock, json!({"cmd":"action", "action":"window-consume-left"})),
+            "{}",
+            json!({"ok":null})
+        )
+        .unwrap();
+        for (q, value) in [
+            ("workspaces", workspace()),
+            ("windows", after_with_omitted_float.clone()),
+        ] {
+            writeln!(request(&sock, json!({"cmd":q})), "{}", json!({"ok":value})).unwrap();
+        }
+        assert!(!client.0.wait().unwrap().success());
+        let message = std::io::read_to_string(client.0.stderr.take().unwrap()).unwrap();
+        assert!(
+            message.contains("acknowledged but not verified"),
+            "expected post-ack verification failure, got: {message}"
+        );
+        assert!(
+            message.contains("omitted slot coordinates"),
+            "expected omitted float slot reason, got: {message}"
+        );
+        assert_eq!(
+            sock.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    // 3. Post-ack extra float omitting both `column` and `row` on destination workspace
+    //    also fails verification in resident `oracle` mode, zero second actions.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sock = listener(dir.path());
+        let _daemon = ChildGuard(cmd(dir.path(), "oracle").spawn().unwrap());
+        let mut watch = request(
+            &sock,
+            json!({"cmd":"subscribe", "events":["windows","workspaces"]}),
+        );
+        until(|| dir.path().join("zk-oracle.sock").exists());
+        for (family, data) in [("windows", before.clone()), ("workspaces", workspace())] {
+            writeln!(watch, "{}", json!({"event":family,"data":data})).unwrap();
+        }
+        until(|| {
+            cmd(dir.path(), "place")
+                .args(["--dry-run", "anchor"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        });
+
+        let mut client = ChildGuard(
+            cmd(dir.path(), "place")
+                .args(["anchor"])
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        for (q, value) in [
+            ("windows", before),
+            ("focused-window", source),
+        ] {
+            writeln!(request(&sock, json!({"cmd":q})), "{}", json!({"ok":value})).unwrap();
+        }
+        writeln!(
+            request(&sock, json!({"cmd":"action", "action":"window-consume-left"})),
+            "{}",
+            json!({"ok":null})
+        )
+        .unwrap();
+        writeln!(
+            watch,
+            "{}",
+            json!({"event":"windows","data":after_with_omitted_float})
+        )
+        .unwrap();
+
+        assert!(!client.0.wait().unwrap().success());
+        let message = std::io::read_to_string(client.0.stderr.take().unwrap()).unwrap();
+        assert!(
+            message.contains("acknowledged but not verified"),
+            "expected post-ack verification failure in oracle mode, got: {message}"
+        );
+        assert!(
+            message.contains("omitted slot coordinates"),
+            "expected omitted float slot reason in oracle mode, got: {message}"
+        );
+        assert_eq!(
+            sock.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}

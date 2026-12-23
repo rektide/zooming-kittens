@@ -5,10 +5,7 @@
 //! Exposes both [`attach_stock`] (for shared-source / Shared Oracle hosts that
 //! already own an [`UmbrielReactiveDriver`]) and [`subscribe_stock`] (for
 //! standalone `zk longcat --backend winstate-umbriel`).
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::{collections::BTreeMap, sync::Arc};
 use tokio::{
     sync::{oneshot, watch},
     task::JoinHandle,
@@ -20,7 +17,7 @@ use winstate_model::{
 };
 use winstate_reactive::{DesktopCut, FollowEnd, FollowItem};
 use winstate_umbriel::{
-    model::{ModelError, Selection},
+    model::{ModelError, RawSlot, Selection},
     reactive::{
         NativeFamilyPositions, ReactiveDriverError, StepOutcome, UmbrielReactiveDriver,
         UmbrielReactiveOptions, UmbrielSourceSession,
@@ -29,6 +26,7 @@ use winstate_umbriel::{
 use zk_desktop::*;
 
 use crate::source::{Options, Source, WindowsRefresh};
+use crate::stock::StockSlot;
 
 /// Projects one Winstate [`DesktopCut`] + [`NativeFamilyPositions`] into a
 /// stock [`DesktopCapture`] (windows, workspaces, outputs, scrolling groups,
@@ -59,16 +57,15 @@ pub(crate) fn project_cut(
         positions.outputs,
     ));
 
-    // Build per-window scrolling slot lookup from Winstate's raw scrolling inputs.
-    let mut slots_by_window: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
-    let mut incomplete_workspaces: BTreeSet<String> = BTreeSet::new();
+    // Build per-window raw scrolling slot lookup from Winstate's raw scrolling inputs.
+    // Preserves explicit slots, explicit outside (-1,-1), omitted, and malformed
+    // coordinates across tiled, floating, and tab-hidden windows identically to
+    // the legacy stock reader.
+    let mut raw_slots_by_window: BTreeMap<&str, RawSlot> = BTreeMap::new();
     if let Some(src_scrolling) = cut.layouts.scrolling.for_source(winstate_source) {
-        for (ws_id, ws_input) in src_scrolling.inputs() {
-            for (win_id, pos) in &ws_input.slots {
-                slots_by_window.insert(win_id.as_str(), (pos.column, pos.row));
-            }
-            if !ws_input.unlocated_tiled.is_empty() {
-                incomplete_workspaces.insert(ws_id.as_str().to_owned());
+        for ws_input in src_scrolling.inputs().values() {
+            for (win_id, raw_slot) in &ws_input.raw_slots {
+                raw_slots_by_window.insert(win_id.as_str(), *raw_slot);
             }
         }
     }
@@ -77,6 +74,9 @@ pub(crate) fn project_cut(
         .seat(&SeatId::from("default"))
         .and_then(|seat| seat.focused_window.value())
         .and_then(|opt| opt.as_ref());
+
+    let mut slots: BTreeMap<WindowKey, StockSlot> = BTreeMap::new();
+    let mut missing_required_stock_field = false;
 
     for w in view.windows() {
         let key = window_key(&scope, w.life.id.as_str());
@@ -87,21 +87,26 @@ pub(crate) fn project_cut(
             .map(|ws| workspace_key(&scope, ws.as_str()));
         let scratchpad = w.scratchpad.value().and_then(|opt| opt.as_ref());
         let flags = w.flags.value();
-        let floating = flags.and_then(|f| f.floating).unwrap_or(false);
+        let floating = flags.and_then(|f| f.floating);
+        if floating.is_none() {
+            missing_required_stock_field = true;
+        }
         let placement = if let Some(sp) = scratchpad {
             Placement::Scratchpad(sp.clone())
-        } else if floating {
-            Placement::Floating
-        } else if ws_opt.is_some() {
-            Placement::Tiled
         } else {
-            Placement::Unknown
+            match floating {
+                Some(true) => Placement::Floating,
+                Some(false) if ws_opt.is_some() => Placement::Tiled,
+                Some(false) | None => Placement::Unknown,
+            }
         };
-        let slot = slots_by_window.get(w.life.id.as_str()).copied();
-        let group = ws_opt.as_ref().zip(slot).map(|(ws, (col, _))| GroupKey {
-            workspace: ws.clone(),
-            position: NativeId::Number(col as u64),
-        });
+        let stock_slot = raw_slots_by_window
+            .get(w.life.id.as_str())
+            .copied()
+            .map(StockSlot::from_winstate)
+            .unwrap_or(StockSlot::Omitted);
+        let group = stock_slot.group_key(ws_opt.as_ref());
+        slots.insert(key.clone(), stock_slot);
 
         let mut target_position = None;
         let mut content_size = None;
@@ -243,89 +248,12 @@ pub(crate) fn project_cut(
         );
     }
 
-    project_groups(&mut after, &slots_by_window, &incomplete_workspaces);
+    if missing_required_stock_field && after.windows_status.is_current() {
+        after.windows_status.health = Health::Stale(LossReason::InvalidSnapshot);
+    }
+
+    crate::stock::project_groups(&mut after, &slots);
     after
-}
-
-fn project_groups(
-    capture: &mut DesktopCapture,
-    slots_by_window: &BTreeMap<&str, (usize, usize)>,
-    incomplete_ws_names: &BTreeSet<String>,
-) {
-    let mut incomplete = BTreeSet::new();
-    for ws in capture.workspaces.keys() {
-        if let NativeId::Text(name) = &ws.native
-            && incomplete_ws_names.contains(name)
-        {
-            incomplete.insert(ws.clone());
-        }
-    }
-
-    let mut groups: BTreeMap<GroupKey, Vec<(usize, WindowKey)>> = BTreeMap::new();
-    for w in capture.windows.values() {
-        if let Some(group) = &w.group
-            && let NativeId::Text(id) = &w.key.native
-            && let Some(&(_, row)) = slots_by_window.get(id.as_str())
-        {
-            groups
-                .entry(group.clone())
-                .or_default()
-                .push((row, w.key.clone()));
-        }
-    }
-
-    for workspace in capture.workspaces.values_mut() {
-        let complete = !incomplete.contains(&workspace.key);
-        if complete
-            && workspace.layout.as_deref() == Some("scrolling")
-            && capture.windows_status.is_current()
-            && capture.workspaces_status.is_current()
-        {
-            workspace.grouping = Evidence::Reported;
-        }
-    }
-
-    for (key, mut rows) in groups {
-        rows.sort();
-        let complete = rows
-            .iter()
-            .enumerate()
-            .all(|(index, (row, _))| *row == index)
-            && !incomplete.contains(&key.workspace);
-        let members: Vec<_> = rows.into_iter().map(|(_, id)| id).collect();
-        let windows: Vec<_> = members.iter().map(|id| &capture.windows[id]).collect();
-        let axis = crate::stock::infer_axis(&windows);
-        let eligible = crate::stock::eligibility(capture, &key, &windows, complete, axis);
-        capture.groups.insert(
-            key.clone(),
-            GroupView {
-                key,
-                members,
-                secondary_axis: axis,
-                membership: if complete {
-                    Evidence::Reported
-                } else {
-                    Evidence::Unavailable
-                },
-                bounds: None,
-                geometry_evidence: if axis.is_some() {
-                    Evidence::Inferred
-                } else {
-                    Evidence::Unavailable
-                },
-                edge_eligibility: eligible,
-            },
-        );
-    }
-
-    capture.capabilities.reported_groups = capture
-        .groups
-        .values()
-        .any(|g| g.membership == Evidence::Reported);
-    capture.capabilities.relative_edge_by_id = capture
-        .groups
-        .values()
-        .any(|g| g.edge_eligibility == EdgeEligibility::Eligible);
 }
 
 fn map_loss_kind(kind: LossKind) -> LossReason {
@@ -497,8 +425,22 @@ pub fn attach_stock(
                     &init_cut,
                     positions,
                 ));
+                let baseline_invalid = matches!(
+                    baseline.windows_status.health,
+                    Health::Stale(LossReason::InvalidSnapshot)
+                ) || matches!(
+                    baseline.workspaces_status.health,
+                    Health::Stale(LossReason::InvalidSnapshot)
+                ) || baseline.outputs_status.as_ref().is_some_and(|s| {
+                    matches!(s.health, Health::Stale(LossReason::InvalidSnapshot))
+                });
                 initial_coords = (active_source, init_ws_epoch, init_epoch);
-                initial_token = (baseline.version, init_cut.admission_token());
+                initial_token = (
+                    baseline.version,
+                    (!baseline_invalid)
+                        .then(|| init_cut.admission_token())
+                        .flatten(),
+                );
                 seen_any_ready = baseline.is_ready();
                 let update =
                     DesktopUpdate::new(empty_arc.clone(), baseline.clone(), Continuity::Initial);
@@ -648,9 +590,6 @@ pub fn attach_stock(
                         &receipt.after,
                         positions,
                     ));
-                    let _ = coord_tx.send((active_source, delta.epoch, epoch));
-                    token_tx.send_replace((after.version, receipt.after.admission_token()));
-
                     let was_invalid = matches!(
                         after.windows_status.health,
                         Health::Stale(LossReason::InvalidSnapshot)
@@ -660,6 +599,13 @@ pub fn attach_stock(
                     ) || after.outputs_status.as_ref().is_some_and(|s| {
                         matches!(s.health, Health::Stale(LossReason::InvalidSnapshot))
                     });
+                    let _ = coord_tx.send((active_source, delta.epoch, epoch));
+                    token_tx.send_replace((
+                        after.version,
+                        (!was_invalid)
+                            .then(|| receipt.after.admission_token())
+                            .flatten(),
+                    ));
 
                     let continuity = if was_invalid {
                         Continuity::Discontinuous(LossReason::InvalidSnapshot)

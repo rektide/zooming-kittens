@@ -587,3 +587,207 @@ async fn c3_subscribe_layout_rejects_automatic_reconnect_option() {
         "expected InvalidOptions for unsupported reconnect policy"
     );
 }
+
+#[tokio::test]
+async fn winstate_stock_matches_legacy_eligibility_and_readiness_across_all_adverse_variants_with_zero_refused_wire_bytes() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use winstate_umbriel::{
+        model::Selection,
+        reactive::{UmbrielReactiveDriver, UmbrielReactiveOptions},
+    };
+    use zk_umbriel::geometry::FrozenGeometry;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock_path = dir.path().join("stock-parity.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let (frame_tx, mut frame_rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    let wire_actions = Arc::new(AtomicUsize::new(0));
+    let wire_actions_srv = Arc::clone(&wire_actions);
+
+    let base_pair = || json!([window("upper", "ws", 0), window("lower", "ws", 1)]);
+    let initial_windows = base_pair();
+
+    let peer = tokio::spawn(async move {
+        let (mut sub_stream, first) = read_json_line(&listener).await;
+        assert_eq!(first["cmd"], "subscribe");
+        write_event(&mut sub_stream, "windows", initial_windows).await;
+        write_event(
+            &mut sub_stream,
+            "workspaces",
+            json!([workspace("ws", "OUT"), workspace("ws-other", "OUT")]),
+        )
+        .await;
+        write_event(&mut sub_stream, "outputs", json!([output("OUT")])).await;
+
+        loop {
+            tokio::select! {
+                Some(data) = frame_rx.recv() => {
+                    write_event(&mut sub_stream, "windows", data).await;
+                }
+                (mut client, q) = read_json_line(&listener) => {
+                    if q["window"] == "zk-qualified-edge-check\0" {
+                        client
+                            .write_all(format!("{}\n", json!({"err":"unknown window: zk-qualified-edge-check\0"})).as_bytes())
+                            .await
+                            .unwrap();
+                    } else {
+                        wire_actions_srv.fetch_add(1, Ordering::SeqCst);
+                        client
+                            .write_all(format!("{}\n", json!({"ok":null})).as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                }
+            }
+        }
+    });
+
+    let mut driver = UmbrielReactiveDriver::open(
+        &sock_path,
+        UmbrielReactiveOptions {
+            selection: Selection::desktop(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    for _ in 0..3 {
+        step_observed(&mut driver).await;
+    }
+
+    let (owner, mut obs) = zk_umbriel::attach_winstate_stock(
+        driver.session(),
+        SourceId::new(Backend::Umbriel, "parity-variants"),
+        zk_umbriel::Options::default(),
+    )
+    .unwrap();
+    let _initial = obs.recv().await.unwrap();
+    let actuator = owner.edge_actuator().await.unwrap();
+
+    let group_for = |c: &DesktopCapture, ws_name: &str| {
+        c.groups
+            .values()
+            .find(|g| g.key.workspace.native == NativeId::Text(ws_name.into()))
+            .cloned()
+    };
+
+    let cases: [(&str, EdgeEligibility, bool, bool); 6] = [
+        ("clean", EdgeEligibility::Eligible, true, true),
+        ("missing floating", EdgeEligibility::FamilyUnavailable, false, false),
+        ("duplicate slot", EdgeEligibility::InconsistentMembership, true, false),
+        ("float with slot", EdgeEligibility::UnsupportedPresentation, true, false),
+        ("hidden with slot", EdgeEligibility::UnsupportedPresentation, true, false),
+        ("outside", EdgeEligibility::Eligible, true, true),
+    ];
+
+    for (variant, expected_elig, expected_ready, expect_wire) in cases {
+        let mut rows = base_pair();
+        let mut extra = window("third", "ws", 2);
+        match variant {
+            "float with slot" => extra["floating"] = json!(true),
+            "duplicate slot" => {
+                extra["floating"] = json!(true);
+                extra["row"] = json!(1);
+            }
+            "hidden with slot" => {
+                extra["tab_hidden"] = json!(true);
+                extra["tabbed"] = json!(true);
+            }
+            "missing floating" => {
+                rows[0].as_object_mut().unwrap().remove("floating");
+            }
+            "outside" => {
+                extra["column"] = json!(-1);
+                extra["row"] = json!(-1);
+            }
+            "clean" => {}
+            _ => unreachable!(),
+        }
+        if !matches!(variant, "missing floating" | "clean") {
+            rows.as_array_mut().unwrap().push(extra);
+        }
+
+        // Legacy reader on exact same frame.
+        let legacy = Harness::ready().send("windows", rows.clone()).after;
+
+        // Winstate stock reader on exact same frame.
+        frame_tx.send(rows).unwrap();
+        step_observed(&mut driver).await;
+        let ws_cap = obs.recv().await.unwrap().after.clone();
+
+        let legacy_g = group_for(&legacy, "ws").expect("legacy group");
+        let ws_g = group_for(&ws_cap, "ws").expect("winstate group");
+
+        assert_eq!(legacy.is_ready(), expected_ready, "{variant}: legacy ready");
+        assert_eq!(ws_cap.is_ready(), legacy.is_ready(), "{variant}: ready parity");
+        assert_eq!(
+            legacy_g.edge_eligibility, expected_elig,
+            "{variant}: legacy eligibility"
+        );
+        assert_eq!(
+            ws_g.edge_eligibility, legacy_g.edge_eligibility,
+            "{variant}: eligibility parity"
+        );
+        assert_eq!(
+            ws_g.membership, legacy_g.membership,
+            "{variant}: membership parity"
+        );
+
+        let before_wire = wire_actions.load(Ordering::SeqCst);
+        let frozen_res = FrozenGeometry::acquire(&ws_cap, &ws_g.key, 2)
+            .and_then(|m| m.compile(&ws_cap, 0, 12.0));
+        if expect_wire {
+            let edge = frozen_res.unwrap_or_else(|e| panic!("{variant}: expected compiled edge, got {e}"));
+            let tx = actuator.execute_frozen(edge).await;
+            assert!(
+                matches!(tx, zk_umbriel::edge::Transmission::Handled),
+                "{variant}: expected Handled, got {tx:?}"
+            );
+            assert_eq!(wire_actions.load(Ordering::SeqCst), before_wire + 1, "{variant}: wire count");
+        } else {
+            assert!(
+                frozen_res.is_err(),
+                "{variant}: refused variant must not compile a frozen edge"
+            );
+            assert_eq!(
+                wire_actions.load(Ordering::SeqCst),
+                before_wire,
+                "{variant}: refused variant must send ZERO wire bytes"
+            );
+        }
+    }
+
+    // Per-workspace isolation: a float/tab contradiction on `ws` leaves `ws-other` Eligible!
+    let mut other_u = window("other-upper", "ws-other", 0);
+    other_u["active"] = json!(false);
+    let mut other_l = window("other-lower", "ws-other", 1);
+    other_l["active"] = json!(false);
+    let mut bad_float = window("bad-float", "ws", 1);
+    bad_float["floating"] = json!(true);
+    let isolated_rows = json!([
+        window("upper", "ws", 0),
+        window("lower", "ws", 1),
+        bad_float,
+        other_u,
+        other_l,
+    ]);
+    frame_tx.send(isolated_rows).unwrap();
+    step_observed(&mut driver).await;
+    let isolated_cap = obs.recv().await.unwrap().after.clone();
+    assert!(isolated_cap.is_ready());
+    assert_eq!(
+        group_for(&isolated_cap, "ws").unwrap().edge_eligibility,
+        EdgeEligibility::InconsistentMembership
+    );
+    assert_eq!(
+        group_for(&isolated_cap, "ws-other").unwrap().edge_eligibility,
+        EdgeEligibility::Eligible
+    );
+
+    owner.shutdown().await.unwrap();
+    driver.close().await.unwrap();
+    peer.abort();
+}

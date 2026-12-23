@@ -1,34 +1,90 @@
 //! Stock projection. Native placement is reported; physical axis is inferred
 //! from separated content rectangles, NOT from coincident x coordinates.
 use std::collections::{BTreeMap, BTreeSet};
-use umbriel_protocol::model::{Window, WindowId};
-use umbriel_state::inventory::FamilySnapshot;
+use winstate_umbriel::model::RawSlot;
 use zk_desktop::*;
+
+/// Raw per-window stock `(column, row)` slot evidence fed identically by both
+/// the legacy Umbriel reducer and the Winstate stock adapter into the shared
+/// stock grouping and eligibility rules.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StockSlot {
+    /// Explicit non-negative `(column, row)` slot.
+    Slot { column: usize, row: usize },
+    /// Explicit outside-the-scrolling-strip sentinel `(-1, -1)`.
+    Outside,
+    /// Both `column` and `row` omitted (`(None, None)`).
+    Omitted,
+    /// Half-reported or out-of-range coordinate pair.
+    Malformed,
+}
+
+impl StockSlot {
+    pub(crate) fn from_i32(column: Option<i32>, row: Option<i32>) -> Self {
+        match (column, row) {
+            (Some(c), Some(r)) if c >= 0 && r >= 0 => Self::Slot {
+                column: c as usize,
+                row: r as usize,
+            },
+            (Some(-1), Some(-1)) => Self::Outside,
+            (None, None) => Self::Omitted,
+            _ => Self::Malformed,
+        }
+    }
+
+    pub(crate) fn from_winstate(raw: RawSlot) -> Self {
+        match raw {
+            RawSlot::Slot(pos) => Self::Slot {
+                column: pos.column,
+                row: pos.row,
+            },
+            RawSlot::Outside => Self::Outside,
+            RawSlot::Omitted => Self::Omitted,
+            RawSlot::Malformed { .. } => Self::Malformed,
+        }
+    }
+
+    pub(crate) fn group_key(self, workspace: Option<&WorkspaceKey>) -> Option<GroupKey> {
+        match (workspace, self) {
+            (Some(ws), Self::Slot { column, .. }) => Some(GroupKey {
+                workspace: ws.clone(),
+                position: NativeId::Number(column as u64),
+            }),
+            _ => None,
+        }
+    }
+}
 
 pub(crate) fn project_groups(
     capture: &mut DesktopCapture,
-    native: &FamilySnapshot<WindowId, Window>,
+    slots: &BTreeMap<WindowKey, StockSlot>,
 ) {
-    // Reported (-1,-1) means outside the scrolling strip, not a missing sibling.
-    // An old payload or half-located row cannot establish complete membership.
+    // Reported (-1,-1) means explicit outside the scrolling strip, not a
+    // missing sibling. An omitted, malformed, or half-reported slot on any
+    // workspace window withholds complete membership for that workspace.
     let mut incomplete = BTreeSet::new();
-    let mut groups: BTreeMap<GroupKey, Vec<(i32, WindowKey)>> = BTreeMap::new();
+    let mut groups: BTreeMap<GroupKey, Vec<(usize, WindowKey)>> = BTreeMap::new();
     for w in capture.windows.values() {
-        let NativeId::Text(id) = &w.key.native else {
-            unreachable!()
-        };
-        let row = &native.entries()[&WindowId::from(id.clone())];
-        if w.placement == Placement::Tiled
-            && w.group.is_none()
-            && (row.column, row.row) != (Some(-1), Some(-1))
-        {
-            incomplete.extend(w.workspace.clone());
-        }
-        if let Some(group) = &w.group {
-            groups
-                .entry(group.clone())
-                .or_default()
-                .push((row.row.expect("located row"), w.key.clone()));
+        let slot = slots.get(&w.key).copied().unwrap_or(StockSlot::Omitted);
+        match slot {
+            StockSlot::Slot { row, .. } => {
+                if let Some(group) = &w.group {
+                    groups
+                        .entry(group.clone())
+                        .or_default()
+                        .push((row, w.key.clone()));
+                } else if w.workspace.is_some() {
+                    incomplete.extend(w.workspace.clone());
+                }
+            }
+            StockSlot::Outside => {
+                // Explicit (-1, -1) nonmember is permitted by the stock contract.
+            }
+            StockSlot::Omitted | StockSlot::Malformed => {
+                if !matches!(w.placement, Placement::Scratchpad(_)) {
+                    incomplete.extend(w.workspace.clone());
+                }
+            }
         }
     }
     for workspace in capture.workspaces.values_mut() {
@@ -46,7 +102,7 @@ pub(crate) fn project_groups(
         let complete = rows
             .iter()
             .enumerate()
-            .all(|(index, (row, _))| *row as usize == index)
+            .all(|(index, (row, _))| *row == index)
             && !incomplete.contains(&key.workspace);
         let members: Vec<_> = rows.into_iter().map(|(_, id)| id).collect();
         let windows: Vec<_> = members.iter().map(|id| &capture.windows[id]).collect();
