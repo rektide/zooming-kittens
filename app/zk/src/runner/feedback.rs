@@ -4,7 +4,7 @@ use crate::config::{FocusSizing, LongcatConfig};
 use std::{collections::BTreeMap, io};
 use zk_desktop as d;
 use zk_longcat::{self as p, feedback::*};
-use zk_umbriel::geometry::{FrozenGeometry, MotionId, PositionResponse, TimerAction};
+use zk_umbriel::geometry::{CancelOutcome, FrozenGeometry, MotionId, PositionResponse, TimerAction};
 
 fn source(scope: &d::Scope) -> p::Source {
     p::Source {
@@ -481,6 +481,10 @@ impl Control {
                             let i = edge.intent.boundary;
                             let before = &model.frame().starts;
                             edge.response.is_none()
+                                && edge
+                                    .outcome
+                                    .as_ref()
+                                    .is_none_or(p::CommandOutcome::may_have_effect)
                                 && (((raw.members[i + 1].start - before[i + 1])
                                     * edge.intent.travel
                                     > 0.0
@@ -646,7 +650,11 @@ impl Control {
         now: u64,
         refresh_pending: bool,
     ) -> io::Result<Option<MotionId>> {
-        if refresh_pending || !self.usable(c) {
+        let command_pending = self
+            .feedback
+            .current()
+            .is_some_and(|a| a.pending().is_some());
+        if refresh_pending || command_pending || !self.usable(c) {
             return Ok(None);
         }
         let mut refresh = None;
@@ -673,12 +681,16 @@ impl Control {
     }
 
     pub fn next_deadline(&self, refresh_pending: bool) -> Option<u64> {
+        let command_pending = self
+            .feedback
+            .current()
+            .is_some_and(|a| a.pending().is_some());
         let model = self
             .slots
             .values()
             .filter_map(|s| s.model.as_ref())
             .filter_map(|m| m.next_deadline_ms())
-            .filter(|_| !refresh_pending)
+            .filter(|_| !refresh_pending && !command_pending)
             .min();
         let acquire = self
             .slots
@@ -784,6 +796,24 @@ impl Control {
     }
 
     pub fn receipt(&mut self, key: CommandKey, outcome: p::CommandOutcome) -> io::Result<()> {
+        if !outcome.may_have_effect() {
+            let id = MotionId {
+                attempt: key.attempt,
+                sequence: key.sequence,
+            };
+            let mut contaminated = false;
+            for slot in self.slots.values_mut() {
+                if let Some(model) = &mut slot.model
+                    && model.cancel_pending(id) == CancelOutcome::Contaminated
+                {
+                    slot.model = None;
+                    contaminated = true;
+                }
+            }
+            if contaminated {
+                self.note("no-effect edge observed target motion; retiring geometry model".into());
+            }
+        }
         self.feedback
             .record_outcome(key, outcome)
             .map_err(io::Error::other)

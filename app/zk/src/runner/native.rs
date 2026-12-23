@@ -40,6 +40,9 @@ pub fn stock_executor(actuator: zk_umbriel::edge::EdgeActuator) -> super::Execut
             };
             match actuator.execute_frozen(*edge).await {
                 zk_umbriel::edge::Transmission::Unsent(message) => Transmission::Unsent(message),
+                zk_umbriel::edge::Transmission::Superseded(message) => {
+                    Transmission::Superseded(message)
+                }
                 zk_umbriel::edge::Transmission::Rejected(message) => {
                     Transmission::Rejected(message)
                 }
@@ -57,6 +60,8 @@ pub fn stock_executor(actuator: zk_umbriel::edge::EdgeActuator) -> super::Execut
 #[cfg_attr(not(feature = "niri"), allow(dead_code))]
 pub enum Transmission {
     Unsent(String),
+    #[cfg_attr(not(feature = "umbriel"), allow(dead_code))]
+    Superseded(String),
     Rejected(String),
     Handled,
     #[cfg_attr(not(feature = "umbriel"), allow(dead_code))]

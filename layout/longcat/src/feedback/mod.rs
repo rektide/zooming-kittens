@@ -365,6 +365,7 @@ impl Feedback {
                 self.finalize(now_ms);
                 return Ok(self.wait(FeedbackPhase::Ready, WaitReason::Completion));
             }
+            let mut awaiting_fresh_observation = false;
             if let Some(edge) = attempt.commands.last() {
                 let failure = match &edge.outcome {
                     Some(CommandOutcome::Unsent) => Some(LimitReason::Unsent),
@@ -383,7 +384,12 @@ impl Feedback {
                     self.finalize(now_ms);
                     return Ok(self.wait(FeedbackPhase::Limited, WaitReason::Completion));
                 }
-                if edge.response.is_none() {
+                if edge.outcome == Some(CommandOutcome::Superseded) {
+                    awaiting_fresh_observation = self
+                        .input
+                        .as_ref()
+                        .is_some_and(|i| i.version <= edge.intent.basis_version);
+                } else if edge.response.is_none() {
                     return Ok(self.wait(FeedbackPhase::Driving, WaitReason::PositionResponse));
                 }
             }
@@ -399,6 +405,9 @@ impl Feedback {
                 self.stop(AttemptEnd::Limited(LimitReason::SubmissionBudget));
                 self.finalize(now_ms);
                 return Ok(self.wait(FeedbackPhase::Limited, WaitReason::Completion));
+            }
+            if awaiting_fresh_observation {
+                return Ok(self.wait(FeedbackPhase::Driving, WaitReason::FreshObservation));
             }
             self.phase = FeedbackPhase::Driving;
             return Ok(FeedbackDecision::Drive(Box::new(attempt.goal.clone())));
@@ -549,8 +558,10 @@ impl Feedback {
                 attempt.goal.inputs.active.as_deref(),
             )
             || attempt.pending().is_some()
-            || attempt.commands.last().is_some_and(|e| {
-                e.response.is_none() || !matches!(e.outcome, Some(CommandOutcome::Handled))
+            || attempt.commands.last().is_some_and(|e| match e.outcome {
+                Some(CommandOutcome::Handled) => e.response.is_none(),
+                Some(CommandOutcome::Superseded) => false,
+                _ => true,
             })
             || now_ms >= attempt.goal.deadline_ms
             || attempt.commands.len() >= attempt.goal.submission_limit
@@ -561,6 +572,10 @@ impl Feedback {
             .input
             .as_ref()
             .is_none_or(|i| i.version != intent.basis_version)
+            || attempt.commands.last().is_some_and(|e| {
+                e.outcome == Some(CommandOutcome::Superseded)
+                    && intent.basis_version <= e.intent.basis_version
+            })
         {
             return Err(FeedbackError::StaleBasis);
         }

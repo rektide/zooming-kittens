@@ -1378,3 +1378,72 @@ fn context_retirement_retains_receipt_but_not_old_prediction_authority() {
         Err(FeedbackError::UnknownCommand)
     );
 }
+
+#[test]
+fn superseded_zero_byte_refusal_waits_for_fresh_observation_and_settles_within_budget() {
+    let (mut f, mut input, goal, mut now) = acquired();
+    let first = submit(&mut f, &input, &goal, now);
+    f.record_outcome(first, CommandOutcome::Superseded).unwrap();
+    // Stale basis must wait for a fresh observation, never latch Limited or resend.
+    wait(
+        f.reconsider(now).unwrap(),
+        FeedbackPhase::Driving,
+        WaitReason::FreshObservation,
+    );
+    assert!(f.completed().is_none());
+    assert_eq!(
+        f.begin_command(
+            goal.id,
+            EdgeIntent {
+                basis_version: input.version,
+                boundary: 0,
+                travel: 16.0,
+            },
+            now,
+        ),
+        Err(FeedbackError::StaleBasis)
+    );
+    // Fresh observation unlocks replanning within the same attempt.
+    input.version += 1;
+    now += 10;
+    let same_goal = drive(f.observe(input.clone(), now).unwrap());
+    assert_eq!(same_goal.id, goal.id);
+    let second = settle(&mut f, &mut input, &same_goal, &mut now);
+    assert_eq!(second.attempt, goal.id);
+    assert_eq!(second.sequence, 2);
+    assert_eq!(f.counters().limited, 0);
+    assert_eq!(f.counters().settled, 1);
+}
+
+#[test]
+fn repeated_superseded_refusals_exhaust_submission_budget_into_limited() {
+    let (mut f, mut input, goal, mut now) = acquired();
+    for i in 0..goal.submission_limit {
+        let key = f
+            .begin_command(
+                goal.id,
+                EdgeIntent {
+                    basis_version: input.version,
+                    boundary: 0,
+                    travel: 16.0,
+                },
+                now,
+            )
+            .unwrap();
+        f.record_outcome(key, CommandOutcome::Superseded).unwrap();
+        input.version += 1;
+        now += 1;
+        let decision = f.observe(input.clone(), now).unwrap();
+        if i + 1 < goal.submission_limit {
+            assert_eq!(drive(decision).id, goal.id);
+        } else {
+            wait(decision, FeedbackPhase::Limited, WaitReason::Completion);
+        }
+    }
+    let done = f.take_completed().unwrap();
+    assert_eq!(done.commands.len(), goal.submission_limit);
+    assert_eq!(
+        done.result.unwrap().end,
+        AttemptEnd::Limited(LimitReason::SubmissionBudget)
+    );
+}

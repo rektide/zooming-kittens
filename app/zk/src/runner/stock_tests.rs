@@ -1543,3 +1543,265 @@ async fn incompatible_client_commit_during_own_response_is_not_taught_as_user_sh
     assert!(rows.last().unwrap()["preferences"][0]["active_share"].is_null());
     assert!(completed(&rows)[0]["result"]["end"]["Limited"].is_object());
 }
+
+fn intent_and_receipt_keys(rows: &[Value]) -> (Vec<Value>, Vec<Value>) {
+    let intents = rows
+        .iter()
+        .filter(|r| r["type"] == "longcat-edge-intent")
+        .map(|r| r["key"].clone())
+        .collect();
+    let receipts = rows
+        .iter()
+        .filter(|r| r["type"] == "longcat-edge-command")
+        .map(|r| r["key"].clone())
+        .collect();
+    (intents, receipts)
+}
+
+#[tokio::test]
+async fn superseded_zero_byte_refusal_on_intervening_commit_replans_and_settles_without_refresh() {
+    for receipt_first in [false, true] {
+        let (result, rows, _, refreshes) = scripted(
+            capture(1, false, &[450., 450.]),
+            config(),
+            &[],
+            0,
+            move |peer, mut calls, stop, _| async move {
+                // Edge 1 moves target position (+16px -> 466/434) while client commit stays pending.
+                let first = call(&mut calls).await;
+                handled(&peer, first, false);
+
+                // Edge 2 is planned while client commit for Edge 1 is still pending.
+                let second = call(&mut calls).await;
+                let Request::Edge(second_edge) = &second.request else {
+                    panic!("expected stock edge");
+                };
+                let stale_basis = second_edge.request.basis;
+
+                let deliver_commit = || {
+                    peer.edit(Continuity::Continuous, |c| {
+                        let ids = c.groups.values().next().unwrap().members.clone();
+                        for (id, height) in ids.iter().zip([466., 434.]) {
+                            c.windows
+                                .get_mut(id)
+                                .unwrap()
+                                .geometry
+                                .content_size
+                                .as_mut()
+                                .unwrap()
+                                .height = height;
+                        }
+                    });
+                };
+
+                if receipt_first {
+                    // Receipt arrives before the superseding observation reaches observer:
+                    // runner must wait for fresh observation without spinning or refreshing.
+                    second
+                        .reply
+                        .send(Transmission::Superseded(
+                            "source observation superseded planned edge basis".into(),
+                        ))
+                        .unwrap();
+                    quiet(&mut calls, 50).await;
+                    deliver_commit();
+                } else {
+                    // Intervening client commit arrives before receipt (even past POSITION_WAIT_MS):
+                    // runner must not refresh while pending and must cancel geometry expectation.
+                    deliver_commit();
+                    quiet(&mut calls, 50).await;
+                    second
+                        .reply
+                        .send(Transmission::Superseded(
+                            "stale or unavailable stock edge basis".into(),
+                        ))
+                        .unwrap();
+                }
+
+                // Runner must replan from the fresh post-commit observation, never stale basis.
+                let third = call(&mut calls).await;
+                let Request::Edge(third_edge) = &third.request else {
+                    panic!("expected stock edge");
+                };
+                assert!(
+                    third_edge.request.basis > stale_basis,
+                    "replanned edge must use fresh basis > {:?}, got {:?}",
+                    stale_basis,
+                    third_edge.request.basis
+                );
+                handled(&peer, third, true);
+                quiet(&mut calls, 30).await;
+                stop.send(()).unwrap();
+                while let Some(call) = calls.recv().await {
+                    handled(&peer, call, true);
+                }
+            },
+        )
+        .await;
+        result.unwrap();
+        assert_eq!(refreshes, 0, "unsent superseded edge must never refresh");
+        assert!(
+            !rows
+                .iter()
+                .any(|r| r["type"] == "longcat-windows-refresh-start"),
+            "no refresh-start event expected for superseded edge"
+        );
+        let attempts = completed(&rows);
+        assert_eq!(attempts[0]["result"]["end"], "Settled");
+        let cmds = attempts[0]["commands"].as_array().unwrap();
+        assert_eq!(cmds.len(), 3);
+        assert_eq!(cmds[0]["outcome"], "Handled");
+        assert_eq!(cmds[1]["outcome"], "Superseded");
+        assert!(cmds[1]["response"].is_null());
+        assert_eq!(cmds[2]["outcome"], "Handled");
+        let (intents, receipts) = intent_and_receipt_keys(&rows);
+        assert_eq!(receipts, intents);
+    }
+}
+
+#[tokio::test]
+async fn repeated_superseded_refusals_exhaust_submission_budget_cleanly() {
+    let (result, rows, _, refreshes) = scripted(
+        capture(1, false, &[450., 450.]),
+        config(),
+        &[],
+        0,
+        |peer, mut calls, stop, _| async move {
+            // 2 members => submission_limit = 8 * (2 - 1) + 2 = 10.
+            for _ in 0..10 {
+                let next = call(&mut calls).await;
+                peer.edit(Continuity::Continuous, |_| {});
+                next.reply
+                    .send(Transmission::Superseded("continuous churn".into()))
+                    .unwrap();
+            }
+            quiet(&mut calls, 60).await;
+            stop.send(()).unwrap();
+        },
+    )
+    .await;
+    result.unwrap();
+    assert_eq!(refreshes, 0);
+    let attempts = completed(&rows);
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(
+        attempts[0]["result"]["end"]["Limited"],
+        "SubmissionBudget"
+    );
+    assert_eq!(attempts[0]["commands"].as_array().unwrap().len(), 10);
+    let (intents, receipts) = intent_and_receipt_keys(&rows);
+    assert_eq!(receipts, intents);
+}
+
+#[tokio::test]
+async fn focus_topology_and_possibly_sent_still_stop_superseded_window() {
+    // 1. Focus change during superseded window retires the old attempt.
+    let (result, rows, _, refreshes) = scripted(
+        capture(1, false, &[450., 450.]),
+        config(),
+        &[],
+        0,
+        |peer, mut calls, stop, _| async move {
+            let first = call(&mut calls).await;
+            peer.focus(Some(1));
+            first
+                .reply
+                .send(Transmission::Superseded("focus changed before send".into()))
+                .unwrap();
+            let second = call(&mut calls).await;
+            let Request::Edge(edge) = &second.request else {
+                panic!("expected stock edge");
+            };
+            assert!(
+                edge.travel < 0.0,
+                "new focus must drive opposite direction, not continue old attempt"
+            );
+            handled(&peer, second, true);
+            handled(&peer, call(&mut calls).await, true);
+            quiet(&mut calls, 30).await;
+            stop.send(()).unwrap();
+            while let Some(call) = calls.recv().await {
+                handled(&peer, call, true);
+            }
+        },
+    )
+    .await;
+    result.unwrap();
+    assert_eq!(refreshes, 0);
+    assert_eq!(
+        completed(&rows)[0]["result"]["end"]["Retired"],
+        "FocusChanged"
+    );
+    let (intents, receipts) = intent_and_receipt_keys(&rows);
+    assert_eq!(receipts, intents);
+
+    // 2. Topology change during superseded window retires the old attempt.
+    let (result, rows, _, refreshes) = scripted(
+        capture(1, false, &[400., 300., 200.]),
+        config(),
+        &[],
+        0,
+        |peer, mut calls, stop, _| async move {
+            let first = call(&mut calls).await;
+            peer.edit(Continuity::Continuous, |c| {
+                let group = c.groups.values_mut().next().unwrap();
+                group.members.reverse();
+                let mut start = 50.;
+                for id in &group.members {
+                    let w = c.windows.get_mut(id).unwrap();
+                    w.geometry.target_position.as_mut().unwrap().y = start;
+                    start += w.geometry.content_size.unwrap().height + 20.;
+                }
+            });
+            first
+                .reply
+                .send(Transmission::Superseded("topology changed before send".into()))
+                .unwrap();
+            let second = call(&mut calls).await;
+            let Request::Edge(edge) = &second.request else {
+                panic!("expected stock edge");
+            };
+            assert_eq!(edge.request.following.native, NativeId::Text("w0".into()));
+            handled(&peer, second, true);
+            stop.send(()).unwrap();
+            while let Some(call) = calls.recv().await {
+                handled(&peer, call, true);
+            }
+        },
+    )
+    .await;
+    result.unwrap();
+    assert_eq!(refreshes, 0);
+    assert_eq!(
+        completed(&rows)[0]["result"]["end"]["Retired"],
+        "TopologyChanged"
+    );
+    let (intents, receipts) = intent_and_receipt_keys(&rows);
+    assert_eq!(receipts, intents);
+
+    // 3. PossiblySent in the same window limits without replaying.
+    let (result, rows, _, _) = scripted(
+        capture(1, false, &[450., 450.]),
+        config(),
+        &[],
+        0,
+        |peer, mut calls, stop, _| async move {
+            let first = call(&mut calls).await;
+            peer.edit(Continuity::Continuous, |_| {});
+            first
+                .reply
+                .send(Transmission::PossiblySent("reply lost after write".into()))
+                .unwrap();
+            quiet(&mut calls, 60).await;
+            stop.send(()).unwrap();
+        },
+    )
+    .await;
+    result.unwrap();
+    let attempts = completed(&rows);
+    assert_eq!(attempts.len(), 1);
+    assert!(attempts[0]["result"]["end"]["Limited"]["PossiblySent"].is_object());
+    assert_eq!(attempts[0]["commands"].as_array().unwrap().len(), 1);
+    let (intents, receipts) = intent_and_receipt_keys(&rows);
+    assert_eq!(receipts, intents);
+}

@@ -553,12 +553,19 @@ fn s1_exact_astra_counterexample_and_driver_drop_send_zero_bytes_when_projector_
         assert_eq!(observer.current().windows.len(), 2);
 
         // 4. Call the verified actuator with the saved request (without waking rt_proj):
-        //    source-issued admission token MUST reject with Unsent and ZERO bytes sent!
+        //    source-issued admission token MUST reject with ZERO bytes sent!
         let outcome = rt_driver.block_on(actuator.execute(saved_request));
-        assert!(
-            matches!(outcome, Transmission::Unsent(_)),
-            "expected Transmission::Unsent when source advanced/dropped, got {outcome:?}"
-        );
+        if drop_driver_instead_of_removing_lower {
+            assert!(
+                matches!(outcome, Transmission::Unsent(_)),
+                "expected Transmission::Unsent when driver dropped, got {outcome:?}"
+            );
+        } else {
+            assert!(
+                matches!(outcome, Transmission::Superseded(_)),
+                "expected Transmission::Superseded when live source advanced, got {outcome:?}"
+            );
+        }
 
         let _ = peer_done_tx.send(());
         peer_thread.join().unwrap();

@@ -158,7 +158,10 @@ async fn drive(
                         Transmission::Handled => CommandOutcome::Handled,
                         Transmission::Rejected(message) => CommandOutcome::Rejected { message },
                         Transmission::PossiblySent(message) => CommandOutcome::PossiblySent { message },
-                        Transmission::Unsent(message) => { drop(message); CommandOutcome::Unsent },
+                        Transmission::Unsent(message) | Transmission::Superseded(message) => {
+                            drop(message);
+                            CommandOutcome::Unsent
+                        }
                     };
                     let proceed = outcome == CommandOutcome::Handled;
                     if !recorded { control.record(current, outcome)?; }

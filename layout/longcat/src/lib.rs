@@ -187,6 +187,9 @@ impl Plan {
 pub enum CommandOutcome {
     /// Definitely not submitted, including the unexecuted initial intent.
     Unsent,
+    /// Provably zero-byte refusal because a newer local observation superseded
+    /// the planned basis before transmission. Reconsider from fresh evidence.
+    Superseded,
     /// Native reply accepted handling; it does not prove visible convergence.
     Handled,
     Rejected {

@@ -43,6 +43,15 @@ pub struct Assessment {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CancelOutcome {
+    NotPending,
+    Cancelled,
+    /// Target motion was already attributed to this never-sent command; the
+    /// geometry model has been invalidated and must be dropped/reacquired.
+    Contaminated,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimerAction {
     WaitUntil(u64),
     /// Exactly one fresh query per silent edge, through Source::refresh_windows.
@@ -363,7 +372,24 @@ impl FrozenGeometry {
         Ok(())
     }
 
-    /// Compatible isolated target movement and cumulative late commits are owned.
+    /// Cancel a pending position expectation when the edge provably had no
+    /// native effect (for example a zero-byte local refusal or rejection).
+    pub fn cancel_pending(&mut self, id: MotionId) -> CancelOutcome {
+        let Some(pending) = self.pending.as_ref() else {
+            return CancelOutcome::NotPending;
+        };
+        if pending.id != id {
+            return CancelOutcome::NotPending;
+        }
+        let contaminated = pending.travel != 0.0;
+        self.pending = None;
+        if contaminated {
+            self.valid = false;
+            CancelOutcome::Contaminated
+        } else {
+            CancelOutcome::Cancelled
+        }
+    }
     /// Any other motion revokes the model; callers yield/reacquire after quietness,
     /// never recalibrate strips from this mixed-time frame.
     pub fn observe(&mut self, capture: &DesktopCapture, now_ms: u64) -> Result<Assessment, String> {

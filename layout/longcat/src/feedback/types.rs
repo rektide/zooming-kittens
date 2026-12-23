@@ -291,6 +291,7 @@ pub enum WaitReason {
     Quiet,
     CoherentGeometry,
     PendingCommand,
+    FreshObservation,
     PositionResponse,
     ClientCommit,
     FocusUnknown,

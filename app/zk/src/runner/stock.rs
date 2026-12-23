@@ -52,6 +52,7 @@ fn outcome(value: Transmission) -> CommandOutcome {
     match value {
         Transmission::Handled => CommandOutcome::Handled,
         Transmission::Unsent(_) => CommandOutcome::Unsent,
+        Transmission::Superseded(_) => CommandOutcome::Superseded,
         Transmission::Rejected(message) => CommandOutcome::Rejected { message },
         Transmission::PossiblySent(message) => CommandOutcome::PossiblySent { message },
         Transmission::GroupHandled(_) => CommandOutcome::PossiblySent {

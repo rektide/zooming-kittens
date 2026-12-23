@@ -59,6 +59,20 @@ impl SourceAdmission {
             None
         }
     }
+
+    pub fn is_superseded(&self, origin: PublicationOrigin, basis: ObservationVersion) -> bool {
+        if !origin.is_bound()
+            || origin != self.origin
+            || !self.handle.is_live()
+            || self.latest.has_changed().is_err()
+        {
+            return false;
+        }
+        let (latest_origin, version, token) = *self.latest.borrow();
+        latest_origin == origin
+            && (version > basis
+                || (version == basis && token.is_some_and(|t| !self.handle.is_current(t))))
+    }
 }
 
 #[derive(Clone)]
@@ -207,6 +221,9 @@ fn prepare_inner(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Transmission {
     Unsent(String),
+    /// Provably zero-byte local refusal because a newer observation on this
+    /// live attachment superseded the planned basis before transmission.
+    Superseded(String),
     Rejected(String),
     /// Native handling, not target-position progress or committed convergence.
     Handled,
@@ -244,6 +261,19 @@ impl EdgeActuator {
             .await
     }
 
+    fn capture_superseded(&self, capture: &DesktopCapture, basis: ObservationVersion) -> bool {
+        self.origin.is_bound()
+            && self
+                .source_admission
+                .as_ref()
+                .is_none_or(|guard| guard.is_live() && guard.origin == self.origin)
+            && self.current.has_changed().is_ok()
+            && capture.is_ready()
+            && capture.origin == self.origin
+            && capture.scope == self.scope
+            && capture.version > basis
+    }
+
     pub(crate) async fn execute_inner_with_hook(
         &self,
         request: RelativeEdgeRequest,
@@ -268,6 +298,11 @@ impl EdgeActuator {
             Some(guard) => match guard.token_for(request.origin, request.basis) {
                 Some(token) => Some((guard.handle.clone(), token)),
                 None => {
+                    if guard.is_superseded(request.origin, request.basis) {
+                        return Transmission::Superseded(
+                            "source observation superseded planned edge basis".into(),
+                        );
+                    }
                     return Transmission::Unsent(
                         "stale or revoked source admission token".into(),
                     );
@@ -279,11 +314,20 @@ impl EdgeActuator {
             Some(authority) => prepare_frozen(capture, &request, authority),
             None => prepare(capture, &request),
         };
-        let action = match compile(&self.current.borrow()) {
-            Ok(action) => action,
-            Err(error) => return Transmission::Unsent(error),
+        let action = {
+            let capture = self.current.borrow();
+            match compile(&capture) {
+                Ok(action) => action,
+                Err(error) => {
+                    if self.capture_superseded(&capture, request.basis) {
+                        return Transmission::Superseded(error);
+                    }
+                    return Transmission::Unsent(error);
+                }
+            }
         };
         let mut check_count = 0usize;
+        let mut superseded = false;
         let result = self
             .endpoint
             .request_if(action.request(), &self.options, || {
@@ -293,20 +337,33 @@ impl EdgeActuator {
                     && authority
                         .as_ref()
                         .is_none_or(|auth| auth.matches_origin(self.origin));
+                let source_live = self
+                    .source_admission
+                    .as_ref()
+                    .is_none_or(|guard| guard.is_live() && guard.origin == self.origin);
                 let source_ok = pinned_source
                     .as_ref()
                     .is_none_or(|(handle, token)| handle.is_current(*token));
-                let ok = origin_ok
-                    && source_ok
-                    && self.current.has_changed().is_ok()
-                    && {
-                        let capture = self.current.borrow();
-                        capture.is_ready()
-                            && capture.origin == self.origin
-                            && capture.scope == self.scope
-                            && capture.version == request.basis
-                            && compile(&capture).is_ok()
-                    };
+                let watch_open = self.current.has_changed().is_ok();
+                let ok = {
+                    let capture = self.current.borrow();
+                    let same_ready = watch_open
+                        && capture.is_ready()
+                        && capture.origin == self.origin
+                        && capture.scope == self.scope;
+                    let ok = origin_ok
+                        && source_ok
+                        && same_ready
+                        && capture.version == request.basis
+                        && compile(&capture).is_ok();
+                    if !ok {
+                        superseded = origin_ok
+                            && source_live
+                            && same_ready
+                            && (capture.version > request.basis || !source_ok);
+                    }
+                    ok
+                };
                 on_check(check_count);
                 ok
             })
@@ -315,6 +372,9 @@ impl EdgeActuator {
         match result {
             Ok(()) => Transmission::Handled,
             Err(Error::Remote(message)) => Transmission::Rejected(message),
+            Err(Error::Precondition) if superseded => {
+                Transmission::Superseded(Error::Precondition.to_string())
+            }
             Err(
                 error @ (Error::Precondition
                 | Error::Connect(_)
@@ -506,10 +566,17 @@ mod admission_tests {
                 .await;
 
             assert_eq!(saw_checks, 2, "must run both pre-connect and post-connect checks");
-            assert!(
-                matches!(outcome, Transmission::Unsent(_)),
-                "expected Unsent on post-connect invalidation, got {outcome:?}"
-            );
+            if terminate_instead_of_advance {
+                assert!(
+                    matches!(outcome, Transmission::Unsent(_)),
+                    "expected Unsent on post-connect termination, got {outcome:?}"
+                );
+            } else {
+                assert!(
+                    matches!(outcome, Transmission::Superseded(_)),
+                    "expected Superseded on post-connect newer cut, got {outcome:?}"
+                );
+            }
 
             source.shutdown().await.unwrap();
             drop(driver);

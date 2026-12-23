@@ -347,3 +347,54 @@ async fn separate_legacy_subscriptions_cannot_borrow_each_others_requests() {
     peer_a.await.unwrap();
     peer_b.await.unwrap();
 }
+
+#[tokio::test]
+async fn stale_basis_on_live_subscription_returns_superseded_with_zero_wire_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("superseded.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let (advance_tx, advance_rx) = oneshot::channel();
+    let peer = tokio::spawn(async move {
+        let mut subscription = initial(&listener).await;
+        probes(&listener).await;
+        advance_rx.await.unwrap();
+        let mut a = window("upper", "ws", 0);
+        let b = window("lower", "ws", 1);
+        a["title"] = json!("committed");
+        family(&mut subscription, "windows", json!([a, b])).await;
+        // Only the fresh request at the newer version should hit the wire.
+        let (socket, command) = read_request(&listener).await;
+        assert_eq!(
+            command,
+            json!({"cmd":"action","action":"window-modify-height-down","delta":0.05,"window":"upper"})
+        );
+        reply(socket, json!({"ok":null})).await;
+        assert!(
+            timeout(Duration::from_millis(40), listener.accept())
+                .await
+                .is_err(),
+            "superseded request must transmit zero bytes"
+        );
+    });
+    let (source, mut observer) = client(&path, Options::default()).await;
+    let actuator = source.edge_actuator().await.unwrap();
+    let stale_req = request(&observer.current(), -0.1);
+    advance_tx.send(()).unwrap();
+    timeout(Duration::from_secs(2), async {
+        while observer.current().version <= stale_req.basis {
+            observer.recv().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        actuator.execute(stale_req).await,
+        Transmission::Superseded(_)
+    ));
+    assert_eq!(
+        actuator.execute(request(&observer.current(), 0.05)).await,
+        Transmission::Handled
+    );
+    source.shutdown().await.unwrap();
+    peer.await.unwrap();
+}
