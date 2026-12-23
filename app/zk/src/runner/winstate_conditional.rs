@@ -862,7 +862,9 @@ pub async fn drive(
                     }
 
                     let newest = collector.cut();
-                    if !caught_up || newest.seq() != processed_cut.seq() {
+                    if !caught_up
+                        || (!follow_closed && !newest.matches_publication(&processed_cut))
+                    {
                         timer.admit(ScheduleRequest {
                             key: (),
                             work: "history-catchup",
@@ -959,7 +961,7 @@ pub async fn drive(
                         }
 
                         let fresh = collector.cut();
-                        if fresh.seq() != processed_cut.seq() {
+                        if fresh.is_terminated() || !fresh.matches_publication(&processed_cut) {
                             timer.admit(ScheduleRequest {
                                 key: (),
                                 work: "admission-history-catchup",

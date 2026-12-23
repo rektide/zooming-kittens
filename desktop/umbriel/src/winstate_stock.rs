@@ -18,14 +18,12 @@ use winstate_model::{
     BoxKind, CommitDelta, Discontinuity, Epoch as WinstateEpoch, Extent, Health as WinstateHealth,
     LossKind, SeatId, SourceId as WinstateSourceId,
 };
-use winstate_reactive::{
-    DesktopCut, FollowEnd, FollowItem, FollowReader, ReactiveCollector,
-};
+use winstate_reactive::{DesktopCut, FollowEnd, FollowItem};
 use winstate_umbriel::{
     model::{ModelError, Selection},
     reactive::{
         NativeFamilyPositions, ReactiveDriverError, StepOutcome, UmbrielReactiveDriver,
-        UmbrielReactiveOptions, UmbrielRefreshHandle,
+        UmbrielReactiveOptions, UmbrielSourceSession,
     },
 };
 use zk_desktop::*;
@@ -390,19 +388,56 @@ fn dirty_workspace_keys(scope: &Scope, delta: &CommitDelta) -> Vec<WorkspaceKey>
         .collect()
 }
 
-/// Attaches a stock Feedback consumer view onto an existing shared Winstate
-/// [`ReactiveCollector`] + [`FollowReader`] + [`UmbrielRefreshHandle`].
+fn active_source_in_cut(
+    cut: &DesktopCut,
+    fallback: WinstateSourceId,
+) -> (WinstateSourceId, WinstateEpoch) {
+    if let Some((&id, st)) = cut.core.sources().iter().rev().find(|(_, s)| s.is_active()) {
+        (id, st.epoch)
+    } else if let Some(st) = cut.core.source(fallback) {
+        (fallback, st.epoch)
+    } else {
+        (fallback, WinstateEpoch::INITIAL)
+    }
+}
+
+fn has_observed_stock_family(cut: &DesktopCut, source: WinstateSourceId) -> bool {
+    let view = cut.view(source);
+    let positions = cut.native_watermarks(source);
+    !matches!(
+        view.windows_health(),
+        WinstateHealth::Waiting | WinstateHealth::NotSelected
+    ) || !matches!(
+        view.workspaces_health(),
+        WinstateHealth::Waiting | WinstateHealth::NotSelected
+    ) || !matches!(
+        view.outputs_health(),
+        WinstateHealth::Waiting | WinstateHealth::NotSelected
+    ) || positions.windows.is_some()
+        || positions.workspaces.is_some()
+        || positions.outputs.is_some()
+}
+
+fn map_follow_end(end: &FollowEnd) -> LossReason {
+    match end {
+        FollowEnd::Lagged { .. } => LossReason::ObserverLag,
+        FollowEnd::Closed => LossReason::Shutdown,
+        FollowEnd::SourceLost { cause, .. } => map_loss_kind(cause.kind),
+    }
+}
+
+/// Attaches a stock Feedback consumer view onto an existing coherent
+/// [`UmbrielSourceSession`].
 ///
 /// The caller retains ownership of [`UmbrielReactiveDriver`]; this projection
-/// runs independently on its own `FollowReader` cursor (the direct stepping
-/// stone to a multi-controller Shared Oracle host).
+/// binds the session's endpoint, ordered `FollowReader`, bounded same-stream
+/// `UmbrielRefreshHandle`, and lock-free `AdmissionHandle` together so
+/// unrelated components cannot be mixed, warm/late attach starts immediately
+/// ready with pinned per-family native watermarks, and stale edge sends are
+/// rejected lock-free in `request_if` even if this projection task is stalled.
 pub fn attach_stock(
-    _collector: Arc<ReactiveCollector>,
-    mut follow: FollowReader,
-    refresh_handle: UmbrielRefreshHandle,
-    endpoint: Endpoint,
+    session: UmbrielSourceSession,
     source: SourceId,
-    winstate_source: WinstateSourceId,
     options: Options,
 ) -> Result<(Source, Observer), umbriel_client::Error> {
     if source.backend != Backend::Umbriel
@@ -417,35 +452,101 @@ pub fn attach_stock(
         ));
     }
 
-    let mut initial = DesktopCapture::empty(
+    let endpoint = session.endpoint().clone();
+    let admission = session.admission();
+    let refresh_handle = session.refresh_handle();
+    let fallback_source = session.current_source();
+    let mut follow = session.follow();
+
+    let mut empty = DesktopCapture::empty(
         Scope {
             source: source.clone(),
             epoch: Epoch(0),
         },
         Capabilities::READ_ONLY,
     );
-    initial.outputs_status = Some(FamilyStatus::default());
-    let mut current = Arc::new(initial);
-    let (publisher, observer) = Publisher::new(current.clone(), options.observer_capacity);
+    empty.outputs_status = Some(FamilyStatus::default());
+    let empty_arc = Arc::new(empty);
+    let (publisher, observer) = Publisher::new(empty_arc.clone(), options.observer_capacity);
+
+    let mut current = empty_arc.clone();
+    let mut active_source = fallback_source;
+    let mut seen_any_ready = false;
+    let mut epoch_offset: u64 = 1;
+    let mut initial_coords = (active_source, WinstateEpoch::INITIAL, Epoch(0));
+    let mut initial_token = (ObservationVersion(0), None);
+    let mut already_ended = false;
+
+    // Synchronously process the pinned `FollowItem::Initial` (or immediate
+    // post-loss `FollowEnd`) captured atomically at `session.follow()` so warm
+    // late attach becomes ready immediately on a quiet running source using the
+    // cut's own pinned per-family native watermarks.
+    match follow.try_recv() {
+        Some(Ok(FollowItem::Initial(init_cut))) => {
+            let (init_source, init_ws_epoch) = active_source_in_cut(&init_cut, fallback_source);
+            active_source = init_source;
+            if has_observed_stock_family(&init_cut, active_source) {
+                let positions = init_cut.native_watermarks(active_source);
+                let init_epoch = Epoch(init_ws_epoch.0.saturating_add(epoch_offset));
+                let baseline = Arc::new(project_cut(
+                    &source,
+                    active_source,
+                    init_epoch,
+                    ObservationVersion(1),
+                    !init_cut.is_terminated(),
+                    &init_cut,
+                    positions,
+                ));
+                initial_coords = (active_source, init_ws_epoch, init_epoch);
+                initial_token = (baseline.version, init_cut.admission_token());
+                seen_any_ready = baseline.is_ready();
+                let update =
+                    DesktopUpdate::new(empty_arc.clone(), baseline.clone(), Continuity::Initial);
+                current = baseline;
+                publisher.publish(update);
+            } else {
+                initial_coords = (active_source, init_ws_epoch, Epoch(0));
+            }
+        }
+        Some(Err(end)) => {
+            let reason = map_follow_end(&end);
+            let after = make_stale_capture(&current, &source, current.scope.epoch, reason.clone());
+            initial_token = (after.version, None);
+            let mut update = DesktopUpdate::new(
+                current,
+                after.clone(),
+                Continuity::Discontinuous(reason),
+            );
+            update.impact = Impact::between(&update.before, &update.after);
+            current = after;
+            publisher.publish(update);
+            already_ended = true;
+        }
+        Some(Ok(FollowItem::Receipt(_))) | None => {}
+    }
+
+    let (token_tx, token_rx) = watch::channel(initial_token);
     let edge = Some(crate::edge::Factory {
         endpoint,
         current: publisher.watch(),
         options: options.native.io,
         serial: Arc::new(tokio::sync::Semaphore::new(1)),
+        source_admission: Some(crate::edge::SourceAdmission {
+            handle: admission,
+            latest: token_rx,
+        }),
     });
-    let (coord_tx, coord_rx) =
-        watch::channel((winstate_source, WinstateEpoch::INITIAL, Epoch(0)));
+    let (coord_tx, coord_rx) = watch::channel(initial_coords);
     let refresh = Some(WindowsRefresh::from_winstate(
-        refresh_handle.clone(),
+        refresh_handle,
         coord_rx,
         publisher.watch(),
     ));
     let (stop, mut stopped) = oneshot::channel();
     let task = tokio::spawn(async move {
-        let mut active_source = winstate_source;
-        let mut positions = NativeFamilyPositions::default();
-        let mut seen_any_ready = false;
-        let mut epoch_offset: u64 = 1;
+        if already_ended {
+            return;
+        }
         let reason = loop {
             let item = tokio::select! {
                 biased;
@@ -459,7 +560,6 @@ pub fn attach_stock(
                     if let Some(disc) = &delta.discontinuity {
                         match disc {
                             Discontinuity::Gap { cause } => {
-                                positions = NativeFamilyPositions::default();
                                 let reason = map_loss_kind(cause.kind);
                                 let next_epoch = Epoch(delta.epoch.0.saturating_add(epoch_offset));
                                 let after = make_stale_capture(
@@ -469,6 +569,7 @@ pub fn attach_stock(
                                     reason.clone(),
                                 );
                                 let _ = coord_tx.send((active_source, delta.epoch, next_epoch));
+                                token_tx.send_replace((after.version, None));
                                 let mut update = DesktopUpdate::new(
                                     current.clone(),
                                     after.clone(),
@@ -480,7 +581,6 @@ pub fn attach_stock(
                             }
                             Discontinuity::SourceReplaced(replaced) => {
                                 active_source = replaced.new_source;
-                                positions = NativeFamilyPositions::default();
                                 let next_epoch = Epoch(current.scope.epoch.0.saturating_add(1));
                                 epoch_offset = next_epoch.0;
                                 let after = make_stale_capture(
@@ -494,6 +594,7 @@ pub fn attach_stock(
                                     WinstateEpoch::INITIAL,
                                     next_epoch,
                                 ));
+                                token_tx.send_replace((after.version, None));
                                 let mut update = DesktopUpdate::new(
                                     current.clone(),
                                     after.clone(),
@@ -526,22 +627,9 @@ pub fn attach_stock(
                         continue;
                     }
 
-                    // Update per-family native positions from the receipt/handle.
-                    let latest_pos = refresh_handle.native_positions();
-                    let view = receipt.after.view(active_source);
-                    if let Some(pos) = receipt.native_pos {
-                        if view.windows_attested_at() == delta.seq {
-                            positions.windows = Some(pos);
-                        }
-                        if view.workspaces_attested_at() == delta.seq {
-                            positions.workspaces = Some(pos);
-                        }
-                        if view.outputs_attested_at() == delta.seq {
-                            positions.outputs = Some(pos);
-                        }
-                    } else {
-                        positions = latest_pos;
-                    }
+                    // Always use the per-family native watermarks pinned atomically
+                    // onto this exact cut — never sample a side channel.
+                    let positions = receipt.after.native_watermarks(active_source);
 
                     let epoch = Epoch(delta.epoch.0.saturating_add(epoch_offset));
                     let next_version = ObservationVersion(
@@ -561,6 +649,7 @@ pub fn attach_stock(
                         positions,
                     ));
                     let _ = coord_tx.send((active_source, delta.epoch, epoch));
+                    token_tx.send_replace((after.version, receipt.after.admission_token()));
 
                     let was_invalid = matches!(
                         after.windows_status.health,
@@ -592,12 +681,12 @@ pub fn attach_stock(
                     current = after;
                     publisher.publish(update);
                 }
-                Some(Err(FollowEnd::Lagged { .. })) => break LossReason::ObserverLag,
-                Some(Err(FollowEnd::Closed)) | None => break LossReason::Shutdown,
-                Some(Err(FollowEnd::SourceLost { cause, .. })) => break map_loss_kind(cause.kind),
+                Some(Err(end)) => break map_follow_end(&end),
+                None => break LossReason::Shutdown,
             }
         };
         let after = make_stale_capture(&current, &source, current.scope.epoch, reason.clone());
+        token_tx.send_replace((after.version, None));
         let mut update = DesktopUpdate::new(
             current,
             after,
@@ -659,9 +748,10 @@ pub async fn subscribe_stock(
 
     let reconnect_policy = options.native.reconnect.clone();
     let mut driver = UmbrielReactiveDriver::connect(
-        endpoint.clone(),
+        endpoint,
         UmbrielReactiveOptions {
             selection: Selection::desktop(),
+            native: options.native.clone(),
             ..Default::default()
         },
     )
@@ -674,20 +764,7 @@ pub async fn subscribe_stock(
         other => umbriel_client::Error::Remote(other.to_string()),
     })?;
 
-    let collector = driver.collector().clone();
-    let follow = driver.follow();
-    let refresh_handle = driver.refresh_handle();
-    let winstate_source = driver.source_id();
-
-    let (attached_source, observer) = attach_stock(
-        collector,
-        follow,
-        refresh_handle,
-        endpoint,
-        source,
-        winstate_source,
-        options,
-    )?;
+    let (attached_source, observer) = attach_stock(driver.session(), source, options)?;
 
     let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
     let driver_task: JoinHandle<()> = tokio::spawn(async move {

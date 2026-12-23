@@ -244,6 +244,7 @@ pub async fn subscribe(
         current: publisher.watch(),
         options: edge_options,
         serial: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+        source_admission: None,
     });
     let refresh = Some(WindowsRefresh {
         inner: WindowsRefreshInner::Native {
@@ -306,10 +307,16 @@ pub async fn subscribe_layout(
             "invalid desktop source/capacity",
         ));
     }
+    if !matches!(options.native.reconnect, umbriel_client::Reconnect::Never) {
+        return Err(umbriel_client::Error::InvalidOptions(
+            "conditional layout subscription does not support automatic reconnect",
+        ));
+    }
     let mut driver = UmbrielReactiveDriver::connect(
         endpoint,
         UmbrielReactiveOptions {
             selection: Selection::layout_state_only(),
+            native: options.native,
             ..Default::default()
         },
     )
