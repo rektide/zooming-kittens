@@ -782,3 +782,412 @@ pub async fn subscribe_stock(
         observer,
     ))
 }
+
+/// Pure, synchronous Winstate M3 stock reducer (`UmbrielDecoder` +
+/// `ReactiveCollector` + `project_cut`) requiring zero sockets, zero tasks,
+/// and zero Tokio runtime.
+///
+/// Mirrors the exact decode, invalid-snapshot, `Gap`, `ReplaceSource`,
+/// per-family watermark, and projection semantics of live
+/// `UmbrielReactiveDriver` + [`attach_stock`] for deterministic offline
+/// replay and differential verification.
+pub struct WinstateStockReducer {
+    origin: PublicationOrigin,
+    source: SourceId,
+    collector: winstate_reactive::ReactiveCollector,
+    decoder: winstate_umbriel::model::UmbrielDecoder,
+    ws_source: WinstateSourceId,
+    current: Arc<DesktopCapture>,
+    seen_any_ready: bool,
+    epoch_offset: u64,
+}
+
+impl WinstateStockReducer {
+    pub fn new(source: SourceId) -> Self {
+        assert_eq!(source.backend, Backend::Umbriel);
+        let mut core = winstate_model::CoreState::new();
+        core.mark_groups_not_selected();
+        let collector = winstate_reactive::ReactiveCollector::from_core(
+            core,
+            winstate_reactive::Limits::default(),
+        );
+        let ws_source = WinstateSourceId(1);
+        collector
+            .publish_payload(
+                ws_source,
+                sync_timing(std::time::Duration::ZERO),
+                winstate_model::CommitPayload::RegisterSource {
+                    identity: winstate_model::InstanceIdentity::new("umbriel"),
+                    continuous: true,
+                },
+            )
+            .expect("register initial synchronous Winstate stock source");
+
+        let origin = PublicationOrigin::next();
+        let mut initial = DesktopCapture::empty(
+            Scope {
+                source: source.clone(),
+                epoch: Epoch(0),
+            },
+            Capabilities::READ_ONLY,
+        );
+        initial.origin = origin;
+        initial.outputs_status = Some(FamilyStatus::default());
+
+        Self {
+            origin,
+            source,
+            collector,
+            decoder: winstate_umbriel::model::UmbrielDecoder::new(),
+            ws_source,
+            current: Arc::new(initial),
+            seen_any_ready: false,
+            epoch_offset: 1,
+        }
+    }
+
+    pub fn capture(&self) -> Arc<DesktopCapture> {
+        self.current.clone()
+    }
+
+    pub fn winstate_source(&self) -> WinstateSourceId {
+        self.ws_source
+    }
+
+    pub fn cut(&self) -> Arc<DesktopCut> {
+        self.collector.cut()
+    }
+
+    /// Feeds one raw `umbriel_client::Observation` (`Epoch`, `Frame`, `Gap`)
+    /// synchronously through `UmbrielDecoder`, `ReactiveCollector`, and
+    /// `project_cut`.
+    pub fn apply(
+        &mut self,
+        now: std::time::Duration,
+        observation: umbriel_client::Observation,
+    ) -> Result<Option<DesktopUpdate>, crate::ReduceError> {
+        use umbriel_client::Observation;
+        use umbriel_protocol::envelope::Family as NativeFamily;
+        use winstate_layout_scrolling::ScrollingWrite;
+        use winstate_layout_umbriel::UmbrielLayoutWrite;
+        use winstate_model::{Commit, CommitPayload, FamilyWrite, Loss};
+        use winstate_reactive::LayoutWrites;
+
+        let timing = sync_timing(now);
+        match observation {
+            // Mirrors live `UmbrielReactiveDriver::step()`: Epoch announcements
+            // are ignored because epoch progression is driven by Gap / ReplaceSource.
+            Observation::Epoch { .. } => Ok(None),
+            Observation::Gap { terminal, .. } => {
+                self.decoder.reset();
+                let delta = self
+                    .collector
+                    .publish_payload(
+                        self.ws_source,
+                        timing,
+                        CommitPayload::Gap {
+                            cause: Loss::new(
+                                LossKind::Disconnected,
+                                format!("Umbriel gap: {terminal:?}"),
+                            ),
+                        },
+                    )
+                    .map_err(|e| crate::ReduceError(e.to_string()))?;
+                let next_epoch = Epoch(delta.epoch.0.saturating_add(self.epoch_offset));
+                let after = make_stale_capture(
+                    &self.current,
+                    &self.source,
+                    next_epoch,
+                    LossReason::Disconnected,
+                );
+                let mut update = DesktopUpdate::new(
+                    self.current.clone(),
+                    after.clone(),
+                    Continuity::Discontinuous(LossReason::Disconnected),
+                );
+                update.impact = Impact::between(&update.before, &update.after);
+                self.current = after;
+                Ok(Some(update))
+            }
+            Observation::Frame {
+                position, bytes, ..
+            } => {
+                let seq = self.collector.next_seq();
+                let epoch = self.collector.source_epoch(self.ws_source);
+                match self.decoder.decode_event_frame_classified(
+                    Selection::desktop(),
+                    seq,
+                    self.ws_source,
+                    epoch,
+                    timing,
+                    &bytes,
+                ) {
+                    Ok(Some(commit)) => {
+                        let mapped = commit.map_layout(|w| LayoutWrites {
+                            scrolling: w.scrolling,
+                            umbriel: w.umbriel,
+                        });
+                        let delta = self
+                            .collector
+                            .publish_with_native_pos(mapped, Some(position))
+                            .map_err(|e| crate::ReduceError(e.to_string()))?;
+                        Ok(self.project_observed_delta(&delta, Some(position)))
+                    }
+                    Ok(None) => Ok(None),
+                    Err((Some(family), err)) => {
+                        let cause = Loss::new(LossKind::DecodeError, err.to_string());
+                        let (windows, workspaces, outputs, seats, scrolling) = match family {
+                            NativeFamily::Windows => {
+                                self.decoder.clear_windows();
+                                (
+                                    Some(FamilyWrite::Unavailable {
+                                        cause: cause.clone(),
+                                    }),
+                                    None,
+                                    None,
+                                    Some(FamilyWrite::Unavailable { cause }),
+                                    ScrollingWrite::ReplaceAll(Vec::new()),
+                                )
+                            }
+                            NativeFamily::Workspaces => {
+                                self.decoder.clear_workspaces();
+                                (
+                                    None,
+                                    Some(FamilyWrite::Unavailable { cause }),
+                                    None,
+                                    None,
+                                    ScrollingWrite::ReplaceAll(Vec::new()),
+                                )
+                            }
+                            NativeFamily::Outputs => {
+                                self.decoder.clear_outputs();
+                                (
+                                    None,
+                                    None,
+                                    Some(FamilyWrite::Unavailable { cause }),
+                                    None,
+                                    ScrollingWrite::None,
+                                )
+                            }
+                            _ => return Ok(None),
+                        };
+                        let commit = Commit::new(
+                            seq,
+                            self.ws_source,
+                            epoch,
+                            CommitPayload::Observe {
+                                windows,
+                                workspaces,
+                                outputs,
+                                seats,
+                                groups: None,
+                                layout: LayoutWrites {
+                                    scrolling,
+                                    umbriel: UmbrielLayoutWrite::None,
+                                },
+                            },
+                        )
+                        .with_timing(timing);
+                        let delta = self
+                            .collector
+                            .publish_with_native_pos(commit, Some(position))
+                            .map_err(|e| crate::ReduceError(e.to_string()))?;
+                        Ok(self.project_observed_delta(&delta, Some(position)))
+                    }
+                    Err((None, err)) => {
+                        self.decoder.reset();
+                        let delta = self
+                            .collector
+                            .publish_payload(
+                                self.ws_source,
+                                timing,
+                                CommitPayload::Gap {
+                                    cause: Loss::new(LossKind::DecodeError, err.to_string()),
+                                },
+                            )
+                            .map_err(|e| crate::ReduceError(e.to_string()))?;
+                        let next_epoch = Epoch(delta.epoch.0.saturating_add(self.epoch_offset));
+                        let after = make_stale_capture(
+                            &self.current,
+                            &self.source,
+                            next_epoch,
+                            LossReason::InvalidSnapshot,
+                        );
+                        let mut update = DesktopUpdate::new(
+                            self.current.clone(),
+                            after.clone(),
+                            Continuity::Discontinuous(LossReason::InvalidSnapshot),
+                        );
+                        update.impact = Impact::between(&update.before, &update.after);
+                        self.current = after;
+                        Ok(Some(update))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Mirrors live `UmbrielReactiveDriver::reconnect` on compositor restart
+    /// (`CommitPayload::ReplaceSource` -> fresh `WinstateSourceId` and
+    /// `LossReason::EpochChanged`).
+    pub fn replace_source(
+        &mut self,
+        now: std::time::Duration,
+        reason: impl Into<String>,
+    ) -> Result<DesktopUpdate, crate::ReduceError> {
+        let old_source = self.ws_source;
+        let new_source = old_source.next();
+        self.decoder.reset();
+        self.ws_source = new_source;
+        self.collector
+            .publish_payload(
+                new_source,
+                sync_timing(now),
+                winstate_model::CommitPayload::ReplaceSource {
+                    old_source,
+                    new_identity: winstate_model::InstanceIdentity::new("umbriel"),
+                    continuous: true,
+                    cause: winstate_model::Loss::new(LossKind::SourceReplaced, reason.into()),
+                },
+            )
+            .map_err(|e| crate::ReduceError(e.to_string()))?;
+        let next_epoch = Epoch(self.current.scope.epoch.0.saturating_add(1));
+        self.epoch_offset = next_epoch.0;
+        let after = make_stale_capture(
+            &self.current,
+            &self.source,
+            next_epoch,
+            LossReason::EpochChanged,
+        );
+        let mut update = DesktopUpdate::new(
+            self.current.clone(),
+            after.clone(),
+            Continuity::Discontinuous(LossReason::EpochChanged),
+        );
+        update.impact = Impact::between(&update.before, &update.after);
+        self.current = after;
+        Ok(update)
+    }
+
+    /// Explicitly marks the synchronous source lost with `reason`, mirroring
+    /// `Reducer::loss`.
+    pub fn loss(
+        &mut self,
+        now: std::time::Duration,
+        reason: LossReason,
+    ) -> Result<DesktopUpdate, crate::ReduceError> {
+        self.decoder.reset();
+        let kind = match &reason {
+            LossReason::InvalidSnapshot => LossKind::DecodeError,
+            LossReason::EpochChanged => LossKind::SourceReplaced,
+            LossReason::ObserverLag => LossKind::Lagged,
+            LossReason::Protocol(_) => LossKind::ProtocolError,
+            LossReason::Disconnected | LossReason::Shutdown => LossKind::Disconnected,
+        };
+        let delta = self
+            .collector
+            .publish_payload(
+                self.ws_source,
+                sync_timing(now),
+                winstate_model::CommitPayload::Gap {
+                    cause: winstate_model::Loss::new(kind, format!("{reason:?}")),
+                },
+            )
+            .map_err(|e| crate::ReduceError(e.to_string()))?;
+        let next_epoch = Epoch(delta.epoch.0.saturating_add(self.epoch_offset));
+        let after = make_stale_capture(&self.current, &self.source, next_epoch, reason.clone());
+        let mut update = DesktopUpdate::new(
+            self.current.clone(),
+            after.clone(),
+            Continuity::Discontinuous(reason),
+        );
+        update.impact = Impact::between(&update.before, &update.after);
+        self.current = after;
+        Ok(update)
+    }
+
+    fn project_observed_delta(
+        &mut self,
+        delta: &CommitDelta,
+        native_pos: Option<u64>,
+    ) -> Option<DesktopUpdate> {
+        if delta.source != self.ws_source {
+            return None;
+        }
+        let family_touched = delta.changed.intersects(
+            winstate_model::ChangeMask::WINDOWS_CATALOG
+                | winstate_model::ChangeMask::WINDOW_LABELS
+                | winstate_model::ChangeMask::WINDOW_STATE
+                | winstate_model::ChangeMask::WINDOW_PLACEMENT
+                | winstate_model::ChangeMask::WINDOW_GEOMETRY
+                | winstate_model::ChangeMask::WORKSPACES
+                | winstate_model::ChangeMask::OUTPUTS
+                | winstate_model::ChangeMask::FOCUS
+                | winstate_model::ChangeMask::CONTINUITY,
+        );
+        if !family_touched && native_pos.is_none() {
+            return None;
+        }
+        let cut = self.collector.cut();
+        let positions = cut.native_watermarks(self.ws_source);
+        let epoch = Epoch(delta.epoch.0.saturating_add(self.epoch_offset));
+        let next_version = ObservationVersion(
+            self.current
+                .version
+                .0
+                .checked_add(1)
+                .expect("observation version exhausted"),
+        );
+        let after = Arc::new(project_cut(
+            self.origin,
+            Scope {
+                source: self.source.clone(),
+                epoch,
+            },
+            self.ws_source,
+            next_version,
+            true,
+            &cut,
+            positions,
+        ));
+        let was_invalid = matches!(
+            after.windows_status.health,
+            Health::Stale(LossReason::InvalidSnapshot)
+        ) || matches!(
+            after.workspaces_status.health,
+            Health::Stale(LossReason::InvalidSnapshot)
+        ) || after
+            .outputs_status
+            .as_ref()
+            .is_some_and(|s| matches!(s.health, Health::Stale(LossReason::InvalidSnapshot)));
+
+        let continuity = if was_invalid {
+            Continuity::Discontinuous(LossReason::InvalidSnapshot)
+        } else if !self.seen_any_ready && self.current.scope.epoch.0 == 0 {
+            Continuity::Initial
+        } else if self.current.scope.epoch != after.scope.epoch {
+            Continuity::Discontinuous(LossReason::EpochChanged)
+        } else {
+            Continuity::Continuous
+        };
+        if after.is_ready() {
+            self.seen_any_ready = true;
+        }
+        let mut update = DesktopUpdate::new(self.current.clone(), after.clone(), continuity);
+        update
+            .impact
+            .workspaces
+            .extend(dirty_workspace_keys(&after.scope, delta));
+        self.current = after;
+        Some(update)
+    }
+}
+
+fn sync_timing(now: std::time::Duration) -> winstate_model::CommitTiming {
+    winstate_model::CommitTiming {
+        received_mono_ns: now.as_nanos().try_into().unwrap_or(u64::MAX),
+        wall_ns: None,
+        read_span: None,
+        cadence: winstate_model::Cadence::Events,
+    }
+}

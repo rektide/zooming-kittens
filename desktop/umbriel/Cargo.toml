@@ -7,12 +7,15 @@ edition = "2024"
 zk-desktop = { version = "0.1.0", path = "../model" }
 umbriel-client = { version = "0.1.0", path = "../../../umbriel-rs/crates/umbriel-client" }
 umbriel-protocol = { version = "0.1.0", path = "../../../umbriel-rs/crates/umbriel-protocol" }
+umbriel-session = { version = "0.1.0", path = "../../../umbriel-rs/crates/umbriel-session" }
 umbriel-state = { version = "0.1.0", path = "../../../umbriel-rs/crates/umbriel-state" }
 umbriel-tracking = { path = "../../../umbriel-rs/crates/tracking" }
-serde = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 kubeless-view-impact = { version = "=0.42.0", path = "../../../kubeless/view/impact" }
 tokio = { version = "1.49.0", features = ["macros", "rt", "sync", "time"] }
 winstate-model = { path = "../../../winstate/model" }
+winstate-layout-scrolling = { path = "../../../winstate/layout/scrolling" }
 winstate-layout-umbriel = { path = "../../../winstate/layout/umbriel" }
 winstate-reactive = { path = "../../../winstate/reactive" }
 winstate-umbriel = { path = "../../../winstate/backend/umbriel", default-features = false, features = ["reactive"] }
