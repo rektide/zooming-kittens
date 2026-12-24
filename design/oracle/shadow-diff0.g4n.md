@@ -9,6 +9,12 @@ date: 2026-12-23
 sources:
   - resource: "agy://0289f6c5-d2d2-4000-87f2-2da0d5fbb8fe"
     title: Completed isolated compositor parity checks, P1/C1/C2/C3/W1/S2/S1 and zk-remediation0 fixes, landed #1 recorded-frame differential comparator, and authored this #2 live passive shadow proposal
+  - resource: "agy://562dde73-e243-4455-85ab-718caf70b664"
+    title: Implemented lean #2 live passive observe shadow (both directions), bounded --record-trace with inconclusive-aware diff, full headless cutover verification, and authored the 2026-12-23 addendum
+  - resource: file:///home/rektide/src/winstate/design/architecture/shadow-review0.gpt63a.md
+    title: External review shaping the leaner observe-only shadow, intake/reverse taps, connection-serial continuity intervals, and explicit bounded trace recording
+  - resource: file:///home/rektide/src/winstate/design/architecture/shadow-probe0.gpt63a.py
+    title: Private peer probe verifying live vs replay scheduling and required-field refusal parity
   - resource: file:///home/rektide/src/winstate/design/architecture/zk-remediation0.gpt63a.md
     title: Post-remediation review recommending same-frame differential comparison before retiring the comparison backend switch
   - resource: ./winstate-road0.gpt63a.md
@@ -209,3 +215,41 @@ Before promoting `--backend winstate-umbriel` to `--backend umbriel`:
 2. **Direction 2 tap seam in `winstate-umbriel`:** Is an opt-in non-blocking `observation_tap: Option<mpsc::Sender<(Duration, Observation)>>` on `UmbrielReactiveOptions` the right low-footprint hook for shadowing legacy behind live `UmbrielReactiveDriver`, or should Direction 2 wait until `UmbrielSourceSession` exposes a generic read-only raw-wire tap?
 3. **Mismatch dump behavior:** Should `--shadow-diff mirror` automatically keep a small in-memory ring buffer (e.g. last 64 `TraceStep`s) and write a self-contained replayable `.jsonl` snippet on the first mismatch when `--shadow-log` is configured, or keep `--record-trace <PATH>` strictly separate and explicit?
 4. **Scope of `observe` vs `mirror`:** Is `observe` needed as a separate mode if `mirror` already handles `--dry-run` cleanly (by simply receiving zero `PrimaryIntent` / `PrimaryReceipt` events), or is having a lightweight capture-only `observe` mode useful when debugging without running two `Feedback` state machines?
+
+---
+
+## Addendum (2026-12-23): Adopted Leaner Design & Cutover-Gate Receipts
+
+Following external review in [shadow-review0.gpt63a.md](file:///home/rektide/src/winstate/design/architecture/shadow-review0.gpt63a.md) (backed by [shadow-probe0.gpt63a.py](file:///home/rektide/src/winstate/design/architecture/shadow-probe0.gpt63a.py)), we adopted the leaner architecture instead of building a second live mirrored `Feedback` controller as a prerequisite for cutover.
+
+### Adopted design refinements
+
+1. **`observe`-only live shadow (`--shadow-diff observe`), deferred `mirror`:**
+   - `--shadow-diff observe` is the sole implemented live shadow mode; `mirror` is deferred unless live dogfooding warrants full runner-operation mirroring.
+   - Explicitly rejected with `InvalidInput` on `--backend niri` and `--umbriel-control conditional` (both in `zk longcat` and `zk generate-systemd`).
+   - `--shadow-log <PATH>` routes `longcat-shadow-mismatch`, `longcat-shadow-status`, and `longcat-shadow-summary` JSONL to a dedicated file (defaulting to `stderr` when omitted), completely isolated from primary's fatal `output.rows` stdout queue.
+2. **Primary-outcome intake tap (Direction 1) & private `#[doc(hidden)]` reverse tap (Direction 2):**
+   - **Direction 1 (`--backend umbriel --shadow-diff observe`):** [`subscribe_with_tap`](/desktop/umbriel/src/source.rs) emits one non-blocking `IntakeTapEvent` per raw `Observation` carrying `run_id`, `connection` serial, `at_ms`, `Arc`-cloned `Observation`, and actual `PrimaryIntakeOutcome` (`Ignored`, `Rejected`, `Updated`, `Lost`), compared against [`WinstateStockReducer`](/desktop/umbriel/src/winstate_stock.rs).
+   - **Direction 2 (`--backend winstate-umbriel --shadow-diff observe`):** [`UmbrielReactiveDriver::set_raw_tap`](file:///home/rektide/src/winstate/backend/umbriel/src/reactive.rs) (`#[doc(hidden)]`, no public raw-stream commitment) emits `RawTapRecord` keyed by `CommitSeq` alongside [`attach_stock_with_tap`](/desktop/umbriel/src/winstate_stock.rs)'s `AttachTapEvent`; the passive shadow correlates both by `CommitSeq` and compares `attach_stock`'s actual emitted `DesktopCapture`/outcome against legacy [`Reducer`](/desktop/umbriel/src/reducer.rs).
+3. **Connection-serial continuity intervals & single epoch retirement:**
+   - Raw `(epoch, position)` values are preserved for diagnosis while `connection` serials map each new subscription onto a monotonic logical continuity interval before legacy replay, and `Gap` + `ReplaceSource` performs a single epoch retirement (`a87ebd12`).
+4. **Writer evaluation telemetry + bounded items & bytes isolation:**
+   - Primary [`runner/stock.rs`](/app/zk/src/runner/stock.rs) updates lock-free atomic counters on every evaluation (`evaluations`, `holds`, `rejected_preparations`, `actual_sends`, `superseded`, `completions`) reported in `longcat-shadow-summary`.
+   - Both shadow and trace queues enforce bounded items (`256`) **and** bounded retained bytes (`4 MiB`) via RAII byte reservations (`QueuedItem::drop`) on dedicated OS threads (`zk-shadow`, `zk-trace`). Any overflow drops non-blockingly, increments `dropped_events`/`dropped_bytes`, marks `inconclusive: true`, emits `longcat-shadow-status` (`state: "lagged"`), and suspends parity claims until a clean post-gap epoch reset. Sink errors, unwritable paths, or panics exit isolated without affecting primary; shutdown waits up to a bounded `500 ms` grace window.
+5. **Explicit bounded `--record-trace <PATH>` & inconclusive-aware `zk longcat diff`:**
+   - [`TraceStep`](/desktop/umbriel/src/diff.rs) adds `header` (`version: 1`, `run_id`, `backend`, `started_at_ms`, effective `config`), `missing_range` (`at_ms`, `dropped_events`, `dropped_bytes`), and `end` (`at_ms`, `complete`, `dropped_events`, `dropped_bytes`) while remaining backwards compatible with existing headerless traces such as [`real_umbriel_trace.jsonl`](/app/zk/tests/fixtures/real_umbriel_trace.jsonl).
+   - [`runner/diff.rs`](/app/zk/src/runner/diff.rs) reports `inconclusive`, `missing_ranges`, `has_header`, and `has_end` in `DiffReport`, stops claiming parity across/after a `missing_range`, and exits non-zero on inconclusive traces.
+
+### Verification receipts (pre-cutover gate — both backends intact)
+
+- **Commits:** Winstate `b246a094` (`#[doc(hidden)] RawObservationTap`), ZK `c884f7ae` (live passive `observe` shadow, bounded `--record-trace`, inconclusive-aware `diff`, tests). Default `--backend umbriel` and legacy `Reducer` remain intact pending human cutover approval.
+- **Automated suites & probes:**
+  - Winstate M3 offline nextest: **99 passed** (6 M3 crates) + **39 passed** (`winstate-umbriel --features reactive`) + **25 passed** (`winstate-umbriel --no-default-features --features model`); strict `clippy --all-targets -- -D warnings` passed.
+  - ZK offline nextest (`--workspace --all-features`): **371 passed, 2 skipped** (including stalled-sink byte-bound/shutdown isolation, Direction 1 & 2 reconnect + non-vacuity, trace round-trip, and truncated/`missing_range` inconclusive tests); strict `clippy --all-targets -- -D warnings` and `--no-default-features --features niri|umbriel` checks passed.
+  - Astra probes: `shadow-probe0.gpt63a.py` (0 mismatches; `active`/`scratchpad`/`floating` refused identically on both backends) and `zk-remediation-probe0.gpt63a.rs` passed with zero regressions.
+- **Isolated headless compositor (`~/src/umbriel-working/build-debug/umbriel`) cutover scorecard:**
+  - `umbriel_stock_feedback` (all 5 cases / 11 `zk longcat` runs: `sticky`, `basic`, `churn`, 7 `matrix` cases, `reconnect`):
+    - **Baseline (`--backend winstate-umbriel`, no shadow):** PASS in `75.32s` (evidence `native.WWyifSS6`).
+    - **Direction 1 (`--backend umbriel --shadow-diff observe`):** PASS in `74.45s` — **1,181** compared frames, **957** eligible frames, **305** actual sends, **0** superseded, **167** completions, **0** dropped events, **0** mismatches, `inconclusive: false` across all 11 runs (evidence `native.RXsrz6r6`).
+    - **Direction 2 (`--backend winstate-umbriel --shadow-diff observe`):** PASS in `74.11s` — **1,179** compared frames, **955** eligible frames, **305** actual sends, **0** superseded, **168** completions, **0** dropped events, **0** mismatches, `inconclusive: false` across all 11 runs (evidence `native.DSAGHHZN`).
+  - Sanity checks: `umbriel_longcat` (`winstate-umbriel`, `3.66s`), `umbriel_place` (`2.57s`), and `umbriel_rows` (`0.93s`) all PASS.
