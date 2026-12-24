@@ -1,9 +1,10 @@
 //! Shared ordered basis-authority state machine for conditional Umbriel Longcat.
 //!
-//! Both `--backend umbriel --umbriel-control conditional` (`control.rs` + `mod.rs`)
-//! and `--backend winstate-umbriel --umbriel-control conditional`
-//! (`winstate_conditional.rs`) fold every ordered native update through
-//! [`NativeAuthority`] while coalescing `Episode::decide` to the caught-up cut.
+//! Both `--backend umbriel --umbriel-control conditional`
+//! (`winstate_conditional.rs`, direct Winstate M3) and the legacy capture-based
+//! `control.rs` + `mod.rs` path (retained for unit tests) fold every ordered
+//! native update through [`NativeAuthority`] while coalescing `Episode::decide`
+//! to the caught-up cut.
 //! This ensures queued external edits (including same-pixel `A -> B -> A`
 //! excursions across drain boundaries), column/member disappearances, and
 //! in-flight receipt/observation reorderings are handled identically.

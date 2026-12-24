@@ -217,13 +217,13 @@ fn check_stock_dry_run(file: &str, env: Option<&str>, cli: Option<&str>, expecte
 
 #[cfg(feature = "umbriel")]
 #[test]
-fn winstate_umbriel_backend_supports_stock_and_direct_conditional_dry_run() {
+fn umbriel_backend_supports_winstate_stock_and_direct_conditional_dry_run() {
     use std::{
         io::{BufRead, BufReader, Read, Write},
         os::unix::net::UnixListener,
     };
 
-    // 1. Stock mode on --backend winstate-umbriel.
+    // 1. Stock mode on promoted --backend umbriel (Winstate M3).
     let dir = tempfile::tempdir().unwrap();
     let stock_sock = dir.path().join("ws-stock.sock");
     let listener = UnixListener::bind(&stock_sock).unwrap();
@@ -251,7 +251,7 @@ fn winstate_umbriel_backend_supports_stock_and_direct_conditional_dry_run() {
         .args([
             "longcat",
             "--backend",
-            "winstate-umbriel",
+            "umbriel",
             "--dry-run",
             "--limit",
             "1",
@@ -272,7 +272,7 @@ fn winstate_umbriel_backend_supports_stock_and_direct_conditional_dry_run() {
         row["type"] == "longcat-feedback" && row["ready"] == true
     }));
 
-    // 2. Conditional mode on --backend winstate-umbriel (direct M3 runner).
+    // 2. Conditional mode on promoted --backend umbriel (direct Winstate M3 runner).
     let cond_sock = dir.path().join("ws-cond.sock");
     let listener = UnixListener::bind(&cond_sock).unwrap();
     let peer = std::thread::spawn(move || {
@@ -322,7 +322,7 @@ fn winstate_umbriel_backend_supports_stock_and_direct_conditional_dry_run() {
         .args([
             "longcat",
             "--backend",
-            "winstate-umbriel",
+            "umbriel",
             "--umbriel-control",
             "conditional",
             "--dry-run",
@@ -346,4 +346,35 @@ fn winstate_umbriel_backend_supports_stock_and_direct_conditional_dry_run() {
             && row["engine"] == "winstate-umbriel-conditional"
             && row["ready"] == true
     }));
+}
+
+#[test]
+fn retired_winstate_umbriel_backend_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [
+        vec!["longcat", "--backend", "winstate-umbriel"],
+        vec![
+            "generate-systemd",
+            "--output",
+            "longcat",
+            "--backend",
+            "winstate-umbriel",
+        ],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_zk"))
+            .env_clear()
+            .env("XDG_CONFIG_HOME", dir.path())
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success(),
+            "retired --backend winstate-umbriel unexpectedly succeeded for {args:?}"
+        );
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains("invalid value 'winstate-umbriel'"),
+            "{args:?}: {stderr}"
+        );
+    }
 }

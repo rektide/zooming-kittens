@@ -1153,7 +1153,7 @@ fn ingest_follow_item(
     }
 }
 
-/// Standalone entry point for `zk longcat --backend winstate-umbriel --umbriel-control conditional`.
+/// Standalone entry point for `zk longcat --backend umbriel --umbriel-control conditional`.
 pub async fn run_standalone(
     command: &LongcatCommand,
     config: &LongcatConfig,
@@ -1394,7 +1394,7 @@ mod tests {
         Cli::parse_from([
             "zk",
             "--backend",
-            "winstate-umbriel",
+            "umbriel",
             "--umbriel-control",
             "conditional",
             "--convergence-timeout-ms",

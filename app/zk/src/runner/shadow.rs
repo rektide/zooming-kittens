@@ -33,10 +33,11 @@ use zk_desktop::{
     LossReason, Scope, SourceId,
 };
 use zk_umbriel::{
-    AttachCommitOutcome, AttachTap, AttachTapEvent, IntakeTap, IntakeTapEvent,
-    PrimaryIntakeOutcome, Reducer, WinstateStockReducer, WinstateStockTaps,
+    AttachCommitOutcome, AttachTap, AttachTapEvent, Reducer, WinstateStockTaps,
     diff::{CaptureMismatch, TraceStep, compare_captures, compare_non_ready_invariants},
 };
+#[cfg(test)]
+use zk_umbriel::{IntakeTap, IntakeTapEvent, PrimaryIntakeOutcome, WinstateStockReducer};
 
 use crate::{
     commands::longcat::{Backend, LongcatCommand, ShadowDiffMode},
@@ -265,6 +266,7 @@ fn approx_capture_bytes(cap: &DesktopCapture) -> usize {
         .saturating_add(512)
 }
 
+#[cfg(test)]
 fn approx_intake_bytes(event: &IntakeTapEvent) -> usize {
     let obs_bytes = approx_observation_bytes(event.observation.as_ref());
     let cap_bytes = match &event.outcome {
@@ -286,15 +288,17 @@ fn approx_attach_bytes(event: &AttachTapEvent) -> usize {
 /// Direction of live passive shadow comparison.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShadowDirection {
-    /// Primary = legacy `umbriel`, Shadow = `WinstateStockReducer`.
+    /// Primary = legacy `umbriel`, Shadow = `WinstateStockReducer` (unit tests).
+    #[cfg(test)]
     LegacyToWinstate,
-    /// Primary = `winstate-umbriel`, Shadow = legacy `Reducer`.
+    /// Primary = Winstate M3 `umbriel`, Shadow = legacy `Reducer`.
     WinstateToLegacy,
 }
 
 impl ShadowDirection {
     fn label(self) -> &'static str {
         match self {
+            #[cfg(test)]
             Self::LegacyToWinstate => "umbriel->winstate",
             Self::WinstateToLegacy => "winstate->umbriel",
         }
@@ -303,6 +307,7 @@ impl ShadowDirection {
 
 #[derive(Debug)]
 enum ShadowInput {
+    #[cfg(test)]
     LegacyIntake(IntakeTapEvent),
     WinstateDriver(RawTapRecord),
     WinstateAttach(AttachTapEvent),
@@ -403,8 +408,10 @@ impl JsonlSink {
 /// Active live shadow comparator + optional wire trace recorder bound to one
 /// `zk longcat` stock run.
 pub struct LiveObservationSession {
+    #[cfg(test)]
     run_id: u64,
     telemetry: Option<Arc<WriterTelemetry>>,
+    #[cfg(test)]
     legacy_tap: Option<IntakeTap>,
     winstate_taps: Option<WinstateStockTaps>,
     shadow_done: Option<oneshot::Receiver<()>>,
@@ -428,13 +435,11 @@ impl LiveObservationSession {
             return None;
         }
         let direction = match command.backend {
-            Backend::Umbriel => ShadowDirection::LegacyToWinstate,
-            Backend::WinstateUmbriel => ShadowDirection::WinstateToLegacy,
+            Backend::Umbriel => ShadowDirection::WinstateToLegacy,
             Backend::Niri => return None,
         };
         let backend_name = match command.backend {
             Backend::Umbriel => "umbriel",
-            Backend::WinstateUmbriel => "winstate-umbriel",
             Backend::Niri => "niri",
         };
         let shadow_target = shadow_enabled.then(|| match &command.shadow_log {
@@ -548,7 +553,10 @@ impl LiveObservationSession {
 
         #[cfg(test)]
         let shadow_tx_test = shadow_tx.clone();
-        let (legacy_tap, winstate_taps) = match direction {
+        #[cfg(test)]
+        let mut legacy_tap: Option<IntakeTap> = None;
+        let winstate_taps = match direction {
+            #[cfg(test)]
             ShadowDirection::LegacyToWinstate => {
                 let tap: IntakeTap = Arc::new(move |event: IntakeTapEvent| {
                     if let Some(tx) = &trace_tx {
@@ -575,7 +583,8 @@ impl LiveObservationSession {
                         let _ = tx.try_push(ShadowInput::LegacyIntake(event), bytes);
                     }
                 });
-                (Some(tap), None)
+                legacy_tap = Some(tap);
+                None
             }
             ShadowDirection::WinstateToLegacy => {
                 let driver_shadow = shadow_tx.clone();
@@ -607,20 +616,19 @@ impl LiveObservationSession {
                         let _ = tx.try_push(ShadowInput::WinstateAttach(event), bytes);
                     })
                 });
-                (
-                    None,
-                    Some(WinstateStockTaps {
-                        driver_tap: Some(driver_tap),
-                        attach_tap,
-                    }),
-                )
+                Some(WinstateStockTaps {
+                    driver_tap: Some(driver_tap),
+                    attach_tap,
+                })
             }
         };
 
         let _ = (&shadow_budget, &trace_budget);
         Self {
+            #[cfg(test)]
             run_id,
             telemetry,
+            #[cfg(test)]
             legacy_tap,
             winstate_taps,
             shadow_done,
@@ -634,6 +642,7 @@ impl LiveObservationSession {
         }
     }
 
+    #[cfg(test)]
     pub fn run_id(&self) -> u64 {
         self.run_id
     }
@@ -642,6 +651,7 @@ impl LiveObservationSession {
         self.telemetry.clone()
     }
 
+    #[cfg(test)]
     pub fn take_legacy_tap(&mut self) -> Option<IntakeTap> {
         self.legacy_tap.take()
     }
@@ -654,7 +664,10 @@ impl LiveObservationSession {
     /// shutdown has closed all tap senders. Never returns an error or blocks
     /// primary shutdown past `grace`.
     pub async fn finish(mut self, grace: Duration) {
-        self.legacy_tap = None;
+        #[cfg(test)]
+        {
+            self.legacy_tap = None;
+        }
         self.winstate_taps = None;
         #[cfg(test)]
         {
@@ -937,6 +950,7 @@ fn run_shadow_thread(
 
     let mut stats = ShadowStats::new();
     match direction {
+        #[cfg(test)]
         ShadowDirection::LegacyToWinstate => {
             let mut engine = LegacyToWinstateShadow::new(source_id);
             while let Some(queued) = rx.blocking_recv() {
@@ -963,6 +977,7 @@ fn run_shadow_thread(
                 let at_ms = match &input {
                     ShadowInput::WinstateDriver(rec) => rec.at_ms,
                     ShadowInput::WinstateAttach(_) => started.elapsed().as_millis() as u64,
+                    #[cfg(test)]
                     ShadowInput::LegacyIntake(_) => continue,
                 };
                 if stats.check_drops(&budget, &mut sink, run_id, direction, at_ms) {
@@ -1020,6 +1035,7 @@ fn run_shadow_thread(
     budget.mark_closed();
 }
 
+#[cfg(test)]
 struct LegacyToWinstateShadow {
     source_id: SourceId,
     winstate: WinstateStockReducer,
@@ -1029,6 +1045,7 @@ struct LegacyToWinstateShadow {
     awaiting_new_interval: bool,
 }
 
+#[cfg(test)]
 impl LegacyToWinstateShadow {
     fn new(source_id: SourceId) -> Self {
         let winstate = WinstateStockReducer::new(source_id.clone());
@@ -1374,6 +1391,7 @@ impl WinstateToLegacyShadow {
                 );
                 return;
             }
+            #[cfg(test)]
             ShadowInput::LegacyIntake(_) => return,
         }
 

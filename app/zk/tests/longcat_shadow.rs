@@ -280,11 +280,10 @@ fn spawn_reconnecting_peer(
 }
 
 #[test]
-fn live_shadow_both_directions_with_reconnect_and_trace_round_trip() {
-    for (backend, expected_dir) in [
-        ("umbriel", "umbriel->winstate"),
-        ("winstate-umbriel", "winstate->umbriel"),
-    ] {
+fn live_shadow_umbriel_winstate_to_legacy_with_reconnect_and_trace_round_trip() {
+    let backend = "umbriel";
+    let expected_dir = "winstate->umbriel";
+    {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join(format!("{backend}.sock"));
         let shadow_log = dir.path().join(format!("{backend}.shadow.jsonl"));
@@ -516,6 +515,7 @@ fn shadow_defaults_to_stderr_and_unwritable_paths_never_abort_primary() {
         .iter()
         .find(|r| r["type"] == "longcat-shadow-summary")
         .expect("summary on stderr");
+    assert_eq!(summary["direction"], json!("winstate->umbriel"));
     assert_eq!(summary["mismatches"], json!(0));
     assert_eq!(summary["inconclusive"], json!(false));
 

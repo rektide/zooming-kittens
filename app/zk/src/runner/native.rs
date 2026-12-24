@@ -64,7 +64,7 @@ pub enum Transmission {
     Superseded(String),
     Rejected(String),
     Handled,
-    #[cfg_attr(not(feature = "umbriel"), allow(dead_code))]
+    #[cfg_attr(not(all(test, feature = "umbriel")), allow(dead_code))]
     GroupHandled(zk_desktop::ConditionalAllocation),
     PossiblySent(String),
 }
@@ -88,7 +88,7 @@ impl Owner {
 }
 
 #[cfg(feature = "umbriel")]
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(not(all(test, feature = "niri")), allow(dead_code))]
 pub async fn subscribe(
     command: &LongcatCommand,
 ) -> io::Result<(Owner, Observer, Option<super::Executor>)> {
@@ -163,98 +163,42 @@ async fn subscribe_dispatch(
             "feature `niri` is disabled in this build",
         )),
         #[cfg(feature = "umbriel")]
-        Backend::Umbriel | Backend::WinstateUmbriel => {
+        Backend::Umbriel => {
+            if command.umbriel_control != UmbrielControl::Stock {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "conditional Umbriel control runs directly via Winstate M3 runner",
+                ));
+            }
             let endpoint = match &command.socket {
                 Some(path) => zk_umbriel::Endpoint::new(path.clone()),
                 None => zk_umbriel::Discovery::from_env()
                     .resolve()
                     .map_err(io::Error::other)?,
             };
-            if command.umbriel_control == UmbrielControl::Stock {
-                let mut options = zk_umbriel::Options::default();
-                options.native.reconnect = zk_umbriel::Reconnect::Retry {
-                    delay: std::time::Duration::from_millis(250),
-                    max_attempts: 8,
-                };
-                let source_id = SourceId::new(zk_desktop::Backend::Umbriel, "longcat");
-                let (owner, observer) = if command.backend == Backend::WinstateUmbriel {
-                    if let Some(taps) = live_obs.and_then(|s| s.take_winstate_taps()) {
-                        zk_umbriel::subscribe_winstate_stock_with_tap(
-                            endpoint,
-                            source_id,
-                            options,
-                            Some(taps),
-                        )
-                        .await
-                    } else {
-                        zk_umbriel::subscribe_winstate_stock(endpoint, source_id, options).await
-                    }
-                } else if let Some(session) = live_obs {
-                    let run_id = session.run_id();
-                    let tap = session.take_legacy_tap();
-                    zk_umbriel::subscribe_with_tap(endpoint, source_id, options, run_id, tap).await
+            let mut options = zk_umbriel::Options::default();
+            options.native.reconnect = zk_umbriel::Reconnect::Retry {
+                delay: std::time::Duration::from_millis(250),
+                max_attempts: 8,
+            };
+            let source_id = SourceId::new(zk_desktop::Backend::Umbriel, "longcat");
+            let (owner, observer) =
+                if let Some(taps) = live_obs.and_then(|s| s.take_winstate_taps()) {
+                    zk_umbriel::subscribe_winstate_stock_with_tap(
+                        endpoint,
+                        source_id,
+                        options,
+                        Some(taps),
+                    )
+                    .await
                 } else {
-                    zk_umbriel::subscribe(endpoint, source_id, options).await
+                    zk_umbriel::subscribe_winstate_stock(endpoint, source_id, options).await
                 }
                 .map_err(io::Error::other)?;
-                return Ok((Owner::Umbriel(owner), observer, None));
-            }
-            let available = zk_umbriel::layout::available(&endpoint)
-                .await
-                .map_err(io::Error::other)?;
-            if !available {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "explicit conditional control requires layout-state/layout-allocate; use ordinary stock control on the working line; no focus workaround",
-                ));
-            }
-            let (owner, observer) = if available {
-                zk_umbriel::subscribe_layout(
-                    endpoint.clone(),
-                    SourceId::new(zk_desktop::Backend::Umbriel, "longcat"),
-                    zk_umbriel::Options::default(),
-                )
-                .await
-            } else {
-                zk_umbriel::subscribe(
-                    endpoint.clone(),
-                    SourceId::new(zk_desktop::Backend::Umbriel, "longcat"),
-                    zk_umbriel::Options::default(),
-                )
-                .await
-            }
-            .map_err(io::Error::other)?;
-            let executor: super::Executor = std::sync::Arc::new(move |request| {
-                let endpoint = endpoint.clone();
-                async move {
-                    let Request::Group(request) = request else {
-                        return Transmission::Unsent("wrong backend request".into());
-                    };
-                    match zk_umbriel::layout::execute(&endpoint, request).await {
-                        zk_umbriel::layout::Transmission::Handled(receipt) => {
-                            Transmission::GroupHandled(receipt)
-                        }
-                        zk_umbriel::layout::Transmission::Rejected(message) => {
-                            Transmission::Rejected(message)
-                        }
-                        zk_umbriel::layout::Transmission::Unsent(message) => {
-                            Transmission::Unsent(message)
-                        }
-                        zk_umbriel::layout::Transmission::PossiblySent(message) => {
-                            Transmission::PossiblySent(message)
-                        }
-                    }
-                }
-                .boxed()
-            });
-            Ok((
-                Owner::Umbriel(owner),
-                observer,
-                available.then_some(executor),
-            ))
+            Ok((Owner::Umbriel(owner), observer, None))
         }
         #[cfg(not(feature = "umbriel"))]
-        Backend::Umbriel | Backend::WinstateUmbriel => Err(io::Error::new(
+        Backend::Umbriel => Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "feature `umbriel` is disabled in this build",
         )),

@@ -51,17 +51,13 @@ pub struct LongcatDiffArgs {
 pub enum Backend {
     Niri,
     Umbriel,
-    /// Umbriel observed directly through Winstate M3 (`UmbrielReactiveDriver` + `FollowReader`).
-    WinstateUmbriel,
 }
 
 impl Backend {
     pub fn require(self) -> io::Result<()> {
         match self {
             Self::Niri => crate::require_feature(cfg!(feature = "niri"), "niri"),
-            Self::Umbriel | Self::WinstateUmbriel => {
-                crate::require_feature(cfg!(feature = "umbriel"), "umbriel")
-            }
+            Self::Umbriel => crate::require_feature(cfg!(feature = "umbriel"), "umbriel"),
         }
     }
 }

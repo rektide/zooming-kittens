@@ -60,7 +60,7 @@ pub async fn run(command: LongcatCommand, config: LongcatConfig) -> io::Result<(
 
     // Direct Winstate M3 conditional route: zero zk_desktop::DesktopCapture shim.
     #[cfg(feature = "umbriel")]
-    if command.backend == crate::commands::longcat::Backend::WinstateUmbriel
+    if command.backend == crate::commands::longcat::Backend::Umbriel
         && command.umbriel_control == crate::commands::longcat::UmbrielControl::Conditional
     {
         let result = winstate_conditional::run_standalone(&command, &config, &mut sink, stop).await;
@@ -69,11 +69,8 @@ pub async fn run(command: LongcatCommand, config: LongcatConfig) -> io::Result<(
     }
 
     #[cfg(feature = "umbriel")]
-    let stock = matches!(
-        command.backend,
-        crate::commands::longcat::Backend::Umbriel
-            | crate::commands::longcat::Backend::WinstateUmbriel
-    ) && command.umbriel_control == crate::commands::longcat::UmbrielControl::Stock;
+    let stock = command.backend == crate::commands::longcat::Backend::Umbriel
+        && command.umbriel_control == crate::commands::longcat::UmbrielControl::Stock;
     #[cfg(not(feature = "umbriel"))]
     let stock = false;
 
