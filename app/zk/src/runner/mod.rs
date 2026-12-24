@@ -9,6 +9,8 @@ mod feedback;
 mod native;
 mod output;
 #[cfg(feature = "umbriel")]
+pub mod shadow;
+#[cfg(feature = "umbriel")]
 mod stock;
 #[cfg(all(test, feature = "umbriel"))]
 mod stock_tests;
@@ -66,7 +68,6 @@ pub async fn run(command: LongcatCommand, config: LongcatConfig) -> io::Result<(
         return result.and(written);
     }
 
-    let (owner, observer, executor) = native::subscribe(&command).await?;
     #[cfg(feature = "umbriel")]
     let stock = matches!(
         command.backend,
@@ -75,18 +76,43 @@ pub async fn run(command: LongcatCommand, config: LongcatConfig) -> io::Result<(
     ) && command.umbriel_control == crate::commands::longcat::UmbrielControl::Stock;
     #[cfg(not(feature = "umbriel"))]
     let stock = false;
+
+    #[cfg(feature = "umbriel")]
+    let mut live_obs = if stock {
+        shadow::LiveObservationSession::start(&command, &config)
+    } else {
+        None
+    };
+
+    #[cfg(feature = "umbriel")]
+    let subscribe_result = native::subscribe_with_live_obs(&command, live_obs.as_mut()).await;
+    #[cfg(not(feature = "umbriel"))]
+    let subscribe_result = native::subscribe(&command).await;
+
+    let (owner, observer, executor) = match subscribe_result {
+        Ok(parts) => parts,
+        Err(err) => {
+            #[cfg(feature = "umbriel")]
+            if let Some(session) = live_obs {
+                session.finish(shadow::SHADOW_SHUTDOWN_GRACE).await;
+            }
+            return Err(err);
+        }
+    };
     let result = if stock {
         #[cfg(feature = "umbriel")]
         {
+            let telemetry = live_obs.as_ref().and_then(|s| s.telemetry());
             match &owner {
                 native::Owner::Umbriel(source) => {
-                    stock::drive(
+                    stock::drive_with_telemetry(
                         observer,
                         stock::Services::native(source),
                         &command,
                         &config,
                         &mut sink,
                         stop,
+                        telemetry,
                     )
                     .await
                 }
@@ -105,6 +131,10 @@ pub async fn run(command: LongcatCommand, config: LongcatConfig) -> io::Result<(
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "native source shutdown deadline"))
         .and_then(|result| result);
+    #[cfg(feature = "umbriel")]
+    if let Some(session) = live_obs {
+        session.finish(shadow::SHADOW_SHUTDOWN_GRACE).await;
+    }
     let written = output.finish().await;
     result.and(shutdown).and(written)
 }

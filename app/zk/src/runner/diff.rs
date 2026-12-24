@@ -155,6 +155,14 @@ pub struct DiffReport {
     pub preferences: Vec<Preference>,
     pub mismatches: Vec<DiffMismatch>,
     pub stopped_early: bool,
+    #[serde(default)]
+    pub inconclusive: bool,
+    #[serde(default)]
+    pub missing_ranges: usize,
+    #[serde(default)]
+    pub has_header: bool,
+    #[serde(default)]
+    pub has_end: bool,
 }
 
 impl DiffReport {
@@ -515,6 +523,9 @@ fn step_type_label(step: &TraceStep) -> &'static str {
         TraceStep::Gap { .. } => "gap",
         TraceStep::Tick { .. } => "tick",
         TraceStep::CommandReceipt { .. } => "command_receipt",
+        TraceStep::Header { .. } => "header",
+        TraceStep::MissingRange { .. } => "missing_range",
+        TraceStep::End { .. } => "end",
     }
 }
 
@@ -535,6 +546,12 @@ pub struct DiffRunner {
     completed_attempts: usize,
     mismatches: Vec<DiffMismatch>,
     stopped_early: bool,
+    has_header: bool,
+    has_end: bool,
+    end_complete: Option<bool>,
+    end_dropped_events: u64,
+    missing_ranges: usize,
+    parity_suspended: bool,
 }
 
 impl DiffRunner {
@@ -557,6 +574,12 @@ impl DiffRunner {
             completed_attempts: 0,
             mismatches: Vec::new(),
             stopped_early: false,
+            has_header: false,
+            has_end: false,
+            end_complete: None,
+            end_dropped_events: 0,
+            missing_ranges: 0,
+            parity_suspended: false,
         })
     }
 
@@ -573,6 +596,30 @@ impl DiffRunner {
         let mut step_mismatches = Vec::new();
 
         match step {
+            TraceStep::Header { .. } => {
+                self.has_header = true;
+                return Ok(self.non_parity_record(step_index, at_ms, step));
+            }
+            TraceStep::MissingRange { .. } => {
+                self.missing_ranges += 1;
+                // Stop claiming capture/decision parity across a missing range.
+                self.parity_suspended = true;
+                return Ok(self.non_parity_record(step_index, at_ms, step));
+            }
+            TraceStep::End {
+                complete,
+                dropped_events,
+                ..
+            } => {
+                self.has_end = true;
+                self.end_complete = Some(*complete);
+                self.end_dropped_events = self.end_dropped_events.saturating_add(*dropped_events);
+                return Ok(self.non_parity_record(step_index, at_ms, step));
+            }
+            _ if self.parity_suspended => {
+                // Never claim parity across or after an unrecovered missing range.
+                return Ok(self.non_parity_record(step_index, at_ms, step));
+            }
             TraceStep::Epoch { epoch, .. } => {
                 self.current_epoch = *epoch;
                 let obs = step
@@ -863,8 +910,35 @@ impl DiffRunner {
         Ok(self.report())
     }
 
+    fn non_parity_record(
+        &self,
+        step_index: usize,
+        at_ms: u64,
+        step: &TraceStep,
+    ) -> DiffStepRecord {
+        DiffStepRecord {
+            step_index,
+            at_ms,
+            step_type: step_type_label(step),
+            legacy_ready: false,
+            winstate_ready: false,
+            decision: FeedbackDecision::Wait {
+                phase: zk_longcat::feedback::FeedbackPhase::Unavailable,
+                reason: WaitReason::NoEligibleGroup,
+            },
+            intent: None,
+            preference_generation: self.legacy_control.feedback.preference_generation(),
+            completed_attempts: Vec::new(),
+            mismatches: Vec::new(),
+        }
+    }
+
     /// Returns the cumulative [`DiffReport`] for all steps processed so far.
     pub fn report(&self) -> DiffReport {
+        let inconclusive = self.missing_ranges > 0
+            || (self.has_header && !self.has_end)
+            || self.end_complete == Some(false)
+            || self.end_dropped_events > 0;
         DiffReport {
             steps_processed: self.steps_processed,
             ready_steps: self.ready_steps,
@@ -875,6 +949,10 @@ impl DiffRunner {
             preferences: self.legacy_control.feedback.preferences().to_vec(),
             mismatches: self.mismatches.clone(),
             stopped_early: self.stopped_early,
+            inconclusive,
+            missing_ranges: self.missing_ranges,
+            has_header: self.has_header,
+            has_end: self.has_end,
         }
     }
 
@@ -913,6 +991,7 @@ pub fn parse_trace_reader(reader: impl BufRead) -> io::Result<Vec<TraceStep>> {
     let mut next_position = 1u64;
     let mut last_at_ms = 0u64;
     let mut saw_any = false;
+    let mut saw_event_step = false;
 
     for (line_no, line) in reader.lines().enumerate() {
         let line = line?;
@@ -926,8 +1005,13 @@ pub fn parse_trace_reader(reader: impl BufRead) -> io::Result<Vec<TraceStep>> {
                 format!("trace line {}: {e}", line_no + 1),
             )
         })?;
-        if !saw_any {
-            saw_any = true;
+        saw_any = true;
+        let is_meta = matches!(
+            step,
+            TraceStep::Header { .. } | TraceStep::MissingRange { .. } | TraceStep::End { .. }
+        );
+        if !is_meta && !saw_event_step {
+            saw_event_step = true;
             if !matches!(step, TraceStep::Epoch { .. }) {
                 steps.push(TraceStep::Epoch {
                     at_ms: step.at_ms(),
@@ -970,7 +1054,8 @@ pub fn run_trace_to_writer(
 }
 
 /// Writes the compact summary JSON (including any mismatches) and converts a
-/// non-zero mismatch count into an `io::Error` for non-zero CLI exit status.
+/// non-zero mismatch count or inconclusive trace into an `io::Error` for
+/// non-zero CLI exit status.
 pub fn finish_diff_output(report: &DiffReport, mut out: impl Write) -> io::Result<()> {
     serde_json::to_writer(&mut out, report).map_err(io::Error::other)?;
     out.write_all(b"\n")?;
@@ -979,6 +1064,12 @@ pub fn finish_diff_output(report: &DiffReport, mut out: impl Write) -> io::Resul
         return Err(io::Error::other(format!(
             "differential check found {} mismatch(es)",
             report.mismatch_count()
+        )));
+    }
+    if report.inconclusive {
+        return Err(io::Error::other(format!(
+            "differential check inconclusive (missing_ranges={}, has_header={}, has_end={})",
+            report.missing_ranges, report.has_header, report.has_end
         )));
     }
     Ok(())
@@ -1242,6 +1333,10 @@ mod tests {
                 detail: intent_diffs[0].clone(),
             }],
             stopped_early: false,
+            inconclusive: false,
+            missing_ranges: 0,
+            has_header: false,
+            has_end: false,
         };
         let mut buf = Vec::new();
         let err = finish_diff_output(&report, &mut buf).unwrap_err();

@@ -109,6 +109,7 @@ fn render_service(
             ("winstate-umbriel", "umbriel.service", "umbriel-session.target")
         }
     };
+    longcat.validate()?;
     longcat.compose(LongcatConfig::default())?;
     let mut args = vec![
         "longcat".to_owned(),
@@ -120,6 +121,25 @@ fn render_service(
     }
     if let Some(socket) = &longcat.socket {
         args.extend(["--socket".to_owned(), path_text(socket)?.to_owned()]);
+    }
+    if let Some(mode) = longcat.shadow_diff {
+        let mode_name = clap::ValueEnum::to_possible_value(&mode)
+            .expect("every shadow-diff mode has a CLI spelling")
+            .get_name()
+            .to_owned();
+        args.extend(["--shadow-diff".to_owned(), mode_name]);
+    }
+    if let Some(shadow_log) = &longcat.shadow_log {
+        args.extend([
+            "--shadow-log".to_owned(),
+            path_text(shadow_log)?.to_owned(),
+        ]);
+    }
+    if let Some(record_trace) = &longcat.record_trace {
+        args.extend([
+            "--record-trace".to_owned(),
+            path_text(record_trace)?.to_owned(),
+        ]);
     }
     for (flag, value) in [
         ("--limit", longcat.limit.map(|value| value.to_string())),

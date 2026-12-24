@@ -87,8 +87,39 @@ impl Owner {
     }
 }
 
+#[cfg(feature = "umbriel")]
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn subscribe(
     command: &LongcatCommand,
+) -> io::Result<(Owner, Observer, Option<super::Executor>)> {
+    subscribe_with_live_obs(command, None).await
+}
+
+#[cfg(not(feature = "umbriel"))]
+pub async fn subscribe(
+    command: &LongcatCommand,
+) -> io::Result<(Owner, Observer, Option<super::Executor>)> {
+    subscribe_inner(command).await
+}
+
+#[cfg(feature = "umbriel")]
+pub async fn subscribe_with_live_obs(
+    command: &LongcatCommand,
+    live_obs: Option<&mut super::shadow::LiveObservationSession>,
+) -> io::Result<(Owner, Observer, Option<super::Executor>)> {
+    subscribe_dispatch(command, live_obs).await
+}
+
+#[cfg(not(feature = "umbriel"))]
+async fn subscribe_inner(
+    command: &LongcatCommand,
+) -> io::Result<(Owner, Observer, Option<super::Executor>)> {
+    subscribe_dispatch(command).await
+}
+
+async fn subscribe_dispatch(
+    command: &LongcatCommand,
+    #[cfg(feature = "umbriel")] live_obs: Option<&mut super::shadow::LiveObservationSession>,
 ) -> io::Result<(Owner, Observer, Option<super::Executor>)> {
     match command.backend {
         #[cfg(feature = "niri")]
@@ -145,20 +176,25 @@ pub async fn subscribe(
                     delay: std::time::Duration::from_millis(250),
                     max_attempts: 8,
                 };
+                let source_id = SourceId::new(zk_desktop::Backend::Umbriel, "longcat");
                 let (owner, observer) = if command.backend == Backend::WinstateUmbriel {
-                    zk_umbriel::subscribe_winstate_stock(
-                        endpoint,
-                        SourceId::new(zk_desktop::Backend::Umbriel, "longcat"),
-                        options,
-                    )
-                    .await
+                    if let Some(taps) = live_obs.and_then(|s| s.take_winstate_taps()) {
+                        zk_umbriel::subscribe_winstate_stock_with_tap(
+                            endpoint,
+                            source_id,
+                            options,
+                            Some(taps),
+                        )
+                        .await
+                    } else {
+                        zk_umbriel::subscribe_winstate_stock(endpoint, source_id, options).await
+                    }
+                } else if let Some(session) = live_obs {
+                    let run_id = session.run_id();
+                    let tap = session.take_legacy_tap();
+                    zk_umbriel::subscribe_with_tap(endpoint, source_id, options, run_id, tap).await
                 } else {
-                    zk_umbriel::subscribe(
-                        endpoint,
-                        SourceId::new(zk_desktop::Backend::Umbriel, "longcat"),
-                        options,
-                    )
-                    .await
+                    zk_umbriel::subscribe(endpoint, source_id, options).await
                 }
                 .map_err(io::Error::other)?;
                 return Ok((Owner::Umbriel(owner), observer, None));

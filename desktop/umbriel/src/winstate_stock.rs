@@ -373,6 +373,62 @@ fn map_follow_end(end: &FollowEnd) -> LossReason {
     }
 }
 
+/// Internal per-commit outcome produced by [`attach_stock_with_tap`].
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub enum AttachCommitOutcome {
+    Updated {
+        capture: Arc<DesktopCapture>,
+        rejected: bool,
+    },
+    Gap {
+        capture: Arc<DesktopCapture>,
+        already_retired: bool,
+        reason: LossReason,
+    },
+    ReplacedSource {
+        capture: Arc<DesktopCapture>,
+        already_retired: bool,
+    },
+    Skipped(Arc<DesktopCapture>),
+}
+
+impl AttachCommitOutcome {
+    pub fn capture(&self) -> &Arc<DesktopCapture> {
+        match self {
+            Self::Updated { capture, .. }
+            | Self::Gap { capture, .. }
+            | Self::ReplacedSource { capture, .. }
+            | Self::Skipped(capture) => capture,
+        }
+    }
+}
+
+/// Internal non-blocking event emitted by [`attach_stock_with_tap`] for
+/// CommitSeq-correlated Direction 2 live shadow verification.
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub enum AttachTapEvent {
+    Commit {
+        seq: winstate_model::CommitSeq,
+        outcome: AttachCommitOutcome,
+    },
+    Lost {
+        reason: LossReason,
+        capture: Arc<DesktopCapture>,
+    },
+}
+
+#[doc(hidden)]
+pub type AttachTap = Arc<dyn Fn(AttachTapEvent) + Send + Sync>;
+
+/// Internal driver + attach taps for Direction 2 live passive shadow / trace recording.
+#[doc(hidden)]
+pub struct WinstateStockTaps {
+    pub driver_tap: Option<winstate_umbriel::reactive::RawObservationTap>,
+    pub attach_tap: Option<AttachTap>,
+}
+
 /// Attaches a stock Feedback consumer view onto an existing coherent
 /// [`UmbrielSourceSession`].
 ///
@@ -386,6 +442,16 @@ pub fn attach_stock(
     session: UmbrielSourceSession,
     source: SourceId,
     options: Options,
+) -> Result<(Source, Observer), umbriel_client::Error> {
+    attach_stock_with_tap(session, source, options, None)
+}
+
+#[doc(hidden)]
+pub fn attach_stock_with_tap(
+    session: UmbrielSourceSession,
+    source: SourceId,
+    options: Options,
+    attach_tap: Option<AttachTap>,
 ) -> Result<(Source, Observer), umbriel_client::Error> {
     if source.backend != Backend::Umbriel
         || options.observer_capacity == 0
@@ -542,6 +608,7 @@ pub fn attach_stock(
             match item {
                 Some(Ok(FollowItem::Initial(_))) => {}
                 Some(Ok(FollowItem::Receipt(receipt))) => {
+                    let seq = receipt.seq;
                     let delta = &receipt.delta;
                     if let Some(disc) = &delta.discontinuity {
                         match disc {
@@ -557,6 +624,16 @@ pub fn attach_stock(
                                 let _ = coord_tx.send((active_source, delta.epoch, next_epoch));
                                 if was_already_retired {
                                     token_tx.send_replace((origin, current.version, None));
+                                    if let Some(tap) = &attach_tap {
+                                        tap(AttachTapEvent::Commit {
+                                            seq,
+                                            outcome: AttachCommitOutcome::Gap {
+                                                capture: current.clone(),
+                                                already_retired: true,
+                                                reason,
+                                            },
+                                        });
+                                    }
                                     continue;
                                 }
                                 let after = make_stale_capture(
@@ -569,11 +646,21 @@ pub fn attach_stock(
                                 let mut update = DesktopUpdate::new(
                                     current.clone(),
                                     after.clone(),
-                                    Continuity::Discontinuous(reason),
+                                    Continuity::Discontinuous(reason.clone()),
                                 );
                                 update.impact = Impact::between(&update.before, &update.after);
                                 current = after;
                                 publisher.publish(update);
+                                if let Some(tap) = &attach_tap {
+                                    tap(AttachTapEvent::Commit {
+                                        seq,
+                                        outcome: AttachCommitOutcome::Gap {
+                                            capture: current.clone(),
+                                            already_retired: false,
+                                            reason,
+                                        },
+                                    });
+                                }
                             }
                             Discontinuity::SourceReplaced(replaced) => {
                                 active_source = replaced.new_source;
@@ -594,6 +681,15 @@ pub fn attach_stock(
                                     // this continuity epoch; bind the new source without bumping
                                     // Epoch or publishing a second retirement.
                                     token_tx.send_replace((origin, current.version, None));
+                                    if let Some(tap) = &attach_tap {
+                                        tap(AttachTapEvent::Commit {
+                                            seq,
+                                            outcome: AttachCommitOutcome::ReplacedSource {
+                                                capture: current.clone(),
+                                                already_retired: true,
+                                            },
+                                        });
+                                    }
                                     continue;
                                 }
                                 let after = make_stale_capture(
@@ -611,12 +707,27 @@ pub fn attach_stock(
                                 update.impact = Impact::between(&update.before, &update.after);
                                 current = after;
                                 publisher.publish(update);
+                                if let Some(tap) = &attach_tap {
+                                    tap(AttachTapEvent::Commit {
+                                        seq,
+                                        outcome: AttachCommitOutcome::ReplacedSource {
+                                            capture: current.clone(),
+                                            already_retired: false,
+                                        },
+                                    });
+                                }
                             }
                             Discontinuity::Close { .. } => break LossReason::Shutdown,
                         }
                         continue;
                     }
                     if delta.source != active_source {
+                        if let Some(tap) = &attach_tap {
+                            tap(AttachTapEvent::Commit {
+                                seq,
+                                outcome: AttachCommitOutcome::Skipped(current.clone()),
+                            });
+                        }
                         continue;
                     }
                     // Skip RegisterSource / Tick commits that carry no family changes.
@@ -632,6 +743,12 @@ pub fn attach_stock(
                             | winstate_model::ChangeMask::CONTINUITY,
                     );
                     if !family_touched && receipt.native_pos.is_none() {
+                        if let Some(tap) = &attach_tap {
+                            tap(AttachTapEvent::Commit {
+                                seq,
+                                outcome: AttachCommitOutcome::Skipped(current.clone()),
+                            });
+                        }
                         continue;
                     }
 
@@ -700,6 +817,15 @@ pub fn attach_stock(
                         .extend(dirty_workspace_keys(&after.scope, delta));
                     current = after;
                     publisher.publish(update);
+                    if let Some(tap) = &attach_tap {
+                        tap(AttachTapEvent::Commit {
+                            seq,
+                            outcome: AttachCommitOutcome::Updated {
+                                capture: current.clone(),
+                                rejected: was_invalid,
+                            },
+                        });
+                    }
                 }
                 Some(Err(end)) => break map_follow_end(&end),
                 None => break LossReason::Shutdown,
@@ -709,11 +835,19 @@ pub fn attach_stock(
         token_tx.send_replace((origin, after.version, None));
         let mut update = DesktopUpdate::new(
             current,
-            after,
-            Continuity::Discontinuous(reason),
+            after.clone(),
+            Continuity::Discontinuous(reason.clone()),
         );
         update.impact = Impact::between(&update.before, &update.after);
         publisher.publish(update);
+        if reason != LossReason::Shutdown
+            && let Some(tap) = &attach_tap
+        {
+            tap(AttachTapEvent::Lost {
+                reason,
+                capture: after,
+            });
+        }
     });
 
     Ok((
@@ -758,6 +892,16 @@ pub async fn subscribe_stock(
     source: SourceId,
     options: Options,
 ) -> Result<(Source, Observer), umbriel_client::Error> {
+    subscribe_stock_with_tap(endpoint, source, options, None).await
+}
+
+#[doc(hidden)]
+pub async fn subscribe_stock_with_tap(
+    endpoint: Endpoint,
+    source: SourceId,
+    options: Options,
+    taps: Option<WinstateStockTaps>,
+) -> Result<(Source, Observer), umbriel_client::Error> {
     if source.backend != Backend::Umbriel
         || options.observer_capacity == 0
         || options
@@ -788,7 +932,17 @@ pub async fn subscribe_stock(
         other => umbriel_client::Error::Remote(other.to_string()),
     })?;
 
-    let (attached_source, observer) = attach_stock(driver.session(), source, options)?;
+    let attach_tap = if let Some(taps) = taps {
+        if let Some(driver_tap) = taps.driver_tap {
+            driver.set_raw_tap(driver_tap);
+        }
+        taps.attach_tap
+    } else {
+        None
+    };
+
+    let (attached_source, observer) =
+        attach_stock_with_tap(driver.session(), source, options, attach_tap)?;
 
     let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
     let driver_task: JoinHandle<()> = tokio::spawn(async move {
@@ -874,6 +1028,13 @@ pub struct WinstateStockReducer {
 
 impl WinstateStockReducer {
     pub fn new(source: SourceId) -> Self {
+        Self::new_at_epoch(source, 1)
+    }
+
+    /// Creates a fresh synchronous reducer whose first continuity interval maps
+    /// to `initial_epoch` (at least `1`), used when resyncing a passive shadow
+    /// cleanly at a post-gap epoch boundary.
+    pub fn new_at_epoch(source: SourceId, initial_epoch: u64) -> Self {
         assert_eq!(source.backend, Backend::Umbriel);
         let mut core = winstate_model::CoreState::new();
         core.mark_groups_not_selected();
@@ -913,7 +1074,7 @@ impl WinstateStockReducer {
             current: Arc::new(initial),
             seen_any_ready: false,
             epoch_base_ws: 0,
-            epoch_base_zk: 1,
+            epoch_base_zk: initial_epoch.max(1),
             epoch_retired: false,
         }
     }

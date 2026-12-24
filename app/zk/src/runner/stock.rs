@@ -4,11 +4,12 @@ use super::{
     Executor,
     feedback::Control,
     native::{Request, Transmission},
+    shadow::WriterTelemetry,
 };
 use crate::{commands::longcat::LongcatCommand, config::LongcatConfig};
 use futures::{FutureExt, future::BoxFuture};
 use serde_json::{Value, json};
-use std::{io, time::Duration};
+use std::{io, sync::Arc, time::Duration};
 use tokio::time::Instant;
 use zk_desktop::{ObserveError, Observer, Scope};
 use zk_longcat::{
@@ -65,6 +66,7 @@ fn completions(
     control: &mut Control,
     sink: &mut impl FnMut(Value) -> io::Result<()>,
     time: u64,
+    telemetry: Option<&WriterTelemetry>,
 ) -> io::Result<FeedbackDecision> {
     loop {
         // Persist BEFORE removing the bounded mailbox. Output failure revokes
@@ -72,6 +74,9 @@ fn completions(
         if let Some(completed) = control.feedback.completed() {
             sink(json!({"type":"longcat-feedback-completed", "attempt":completed}))?;
             control.feedback.take_completed();
+            if let Some(t) = telemetry {
+                t.record_completion();
+            }
         }
         let decision = control
             .feedback
@@ -91,13 +96,26 @@ fn completions(
 
 /// Kept separate from Episode's niri/explicit-conditional runner. The services
 /// boundary permits scripted peers without importing protocol types into policy.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) async fn drive(
+    observer: Observer,
+    services: Services<'_>,
+    command: &LongcatCommand,
+    config: &LongcatConfig,
+    sink: &mut impl FnMut(Value) -> io::Result<()>,
+    stop: BoxFuture<'static, io::Result<()>>,
+) -> io::Result<()> {
+    drive_with_telemetry(observer, services, command, config, sink, stop, None).await
+}
+
+pub(super) async fn drive_with_telemetry(
     mut observer: Observer,
     services: Services<'_>,
     command: &LongcatCommand,
     config: &LongcatConfig,
     sink: &mut impl FnMut(Value) -> io::Result<()>,
     mut stop: BoxFuture<'static, io::Result<()>>,
+    telemetry: Option<Arc<WriterTelemetry>>,
 ) -> io::Result<()> {
     let origin = Instant::now();
     let mut control = Control::new(config, command.convergence_timeout_ms)?;
@@ -123,7 +141,13 @@ pub(super) async fn drive(
                 }} => {
                     let (key, _) = pending.take().expect("owned command");
                     let native_receipt = format!("{receipt:?}");
-                    control.receipt(key, outcome(receipt))?;
+                    let mapped = outcome(receipt);
+                    if matches!(mapped, CommandOutcome::Superseded)
+                        && let Some(t) = telemetry.as_deref()
+                    {
+                        t.record_superseded();
+                    }
+                    control.receipt(key, mapped)?;
                     sink(json!({"type":"longcat-edge-command", "key":key, "native_receipt":native_receipt}))?;
                     dirty = true;
                 }
@@ -203,7 +227,10 @@ pub(super) async fn drive(
                         refresh = Some((services.refresh)(processed.scope.clone(), timeout));
                         sink(json!({"type":"longcat-windows-refresh-start", "attempt":id.attempt,"sequence":id.sequence}))?;
                     }
-                    let decision = completions(&mut control, sink, time)?;
+                    let decision = completions(&mut control, sink, time, telemetry.as_deref())?;
+                    if let Some(t) = telemetry.as_deref() {
+                        t.record_evaluation(matches!(decision, FeedbackDecision::Wait { .. }));
+                    }
                     sink(control.diagnostics(&processed, &decision, command.dry_run))?;
                     if control.usable(&processed) { emitted += 1; }
                     if command.limit.is_some_and(|n| emitted >= n) && !control.stopping {
@@ -243,14 +270,22 @@ pub(super) async fn drive(
                             }
                             if let Some(Request::Edge(edge)) = control.prepare(&fresh, goal, now(origin))? {
                                 let key = control.feedback.current().and_then(|a|a.pending()).expect("admitted command").key;
+                                if let Some(t) = telemetry.as_deref() {
+                                    t.record_actual_send();
+                                }
                                 sink(json!({"type":"longcat-edge-intent", "key":key,
                                     "intent":control.feedback.current().and_then(|a|a.pending()).map(|e|&e.intent),
                                     "target":super::bridge::native_id(&edge.request.target.native),
                                     "following":super::bridge::native_id(&edge.request.following.native),
                                     "axis":format!("{:?}",edge.request.axis), "fraction":edge.request.fraction}))?;
                                 pending = Some((key, execute(Request::Edge(edge))));
-                            } else if control.feedback.completed().is_some() || control.feedback.current().is_some_and(|a|a.stopping.is_some()) {
-                                dirty = true;
+                            } else {
+                                if let Some(t) = telemetry.as_deref() {
+                                    t.record_rejected_preparation();
+                                }
+                                if control.feedback.completed().is_some() || control.feedback.current().is_some_and(|a|a.stopping.is_some()) {
+                                    dirty = true;
+                                }
                             }
                         }
                     }
@@ -289,6 +324,11 @@ pub(super) async fn drive(
                 message: "runner drain deadline; no replay".into(),
             },
         };
+        if matches!(receipt, CommandOutcome::Superseded)
+            && let Some(t) = telemetry.as_deref()
+        {
+            t.record_superseded();
+        }
         control.receipt(key, receipt.clone())?;
         let _ = sink(
             json!({"type":"longcat-edge-command", "key":key, "outcome":receipt,"draining":true}),
@@ -303,7 +343,7 @@ pub(super) async fn drive(
         // even constructed, so this is genuinely unsent rather than uncertain.
         control.receipt(key, CommandOutcome::Unsent)?;
     }
-    let completed = completions(&mut control, sink, now(origin));
+    let completed = completions(&mut control, sink, now(origin), telemetry.as_deref());
     let final_output = sink(
         json!({"type":"longcat-feedback-stopped", "counters":control.feedback.counters(),
         "preferences":control.feedback.preferences(), "pending":control.feedback.current()}),

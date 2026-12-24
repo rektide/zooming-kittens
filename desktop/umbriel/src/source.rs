@@ -215,12 +215,53 @@ impl Drop for Source {
     }
 }
 
+/// Actual primary intake outcome emitted by legacy [`subscribe_with_tap`].
+#[derive(Debug, Clone)]
+pub enum PrimaryIntakeOutcome {
+    Ignored,
+    Rejected {
+        capture: Arc<DesktopCapture>,
+        message: String,
+    },
+    Updated(Arc<DesktopCapture>),
+    Lost {
+        capture: Arc<DesktopCapture>,
+        reason: LossReason,
+    },
+}
+
+/// One non-blocking observation record emitted at legacy stock intake.
+#[derive(Debug, Clone)]
+pub struct IntakeTapEvent {
+    pub run_id: u64,
+    pub connection: u64,
+    pub at_ms: u64,
+    pub observation: Option<umbriel_client::Observation>,
+    pub outcome: PrimaryIntakeOutcome,
+}
+
+/// Non-blocking callback invoked at legacy stock intake when shadowing or trace
+/// recording is explicitly enabled.
+pub type IntakeTap = Arc<dyn Fn(IntakeTapEvent) + Send + Sync>;
+
 /// The native source drains independently; this adapter owns one bounded native
 /// observer and republishes semantic captures without blocking on consumers.
 pub async fn subscribe(
     endpoint: Endpoint,
     source: SourceId,
     options: Options,
+) -> Result<(Source, Observer), umbriel_client::Error> {
+    subscribe_with_tap(endpoint, source, options, 0, None).await
+}
+
+/// Same as [`subscribe`], with an optional non-blocking [`IntakeTap`] emitting
+/// each raw observation alongside its actual primary intake outcome.
+pub async fn subscribe_with_tap(
+    endpoint: Endpoint,
+    source: SourceId,
+    options: Options,
+    run_id: u64,
+    tap: Option<IntakeTap>,
 ) -> Result<(Source, Observer), umbriel_client::Error> {
     if source.backend != Backend::Umbriel
         || options.observer_capacity == 0
@@ -258,6 +299,7 @@ pub async fn subscribe(
     let (stop, mut stopped) = oneshot::channel();
     let task = tokio::spawn(async move {
         let origin = Instant::now();
+        let mut connection: u64 = 0;
         let reason = loop {
             let item = tokio::select! {
                 biased;
@@ -265,11 +307,62 @@ pub async fn subscribe(
                 item = observations.recv() => item,
             };
             match item {
-                Ok(item) => match reducer.apply(origin.elapsed(), item) {
-                    Ok(Some(update)) => publisher.publish(update),
-                    Ok(None) => {}
-                    Err(error) => break LossReason::Protocol(error.to_string()),
-                },
+                Ok(item) => {
+                    let is_epoch = matches!(item, umbriel_client::Observation::Epoch { .. });
+                    let is_gap = matches!(item, umbriel_client::Observation::Gap { .. });
+                    if is_epoch {
+                        connection = connection.saturating_add(1);
+                    } else if connection == 0 {
+                        connection = 1;
+                    }
+                    let tapped_obs = tap.as_ref().map(|_| item.clone());
+                    let elapsed = origin.elapsed();
+                    let at_ms = elapsed.as_millis() as u64;
+                    match reducer.apply(elapsed, item) {
+                        Ok(Some(update)) => {
+                            let tap_outcome = tap.as_ref().map(|_| {
+                                if is_gap {
+                                    PrimaryIntakeOutcome::Lost {
+                                        capture: update.after.clone(),
+                                        reason: LossReason::Disconnected,
+                                    }
+                                } else if matches!(
+                                    update.continuity,
+                                    Continuity::Discontinuous(LossReason::InvalidSnapshot)
+                                ) {
+                                    PrimaryIntakeOutcome::Rejected {
+                                        capture: update.after.clone(),
+                                        message: "invalid snapshot".into(),
+                                    }
+                                } else {
+                                    PrimaryIntakeOutcome::Updated(update.after.clone())
+                                }
+                            });
+                            publisher.publish(update);
+                            if let (Some(tap_fn), Some(outcome)) = (&tap, tap_outcome) {
+                                tap_fn(IntakeTapEvent {
+                                    run_id,
+                                    connection,
+                                    at_ms,
+                                    observation: tapped_obs,
+                                    outcome,
+                                });
+                            }
+                        }
+                        Ok(None) => {
+                            if let Some(tap_fn) = &tap {
+                                tap_fn(IntakeTapEvent {
+                                    run_id,
+                                    connection,
+                                    at_ms,
+                                    observation: tapped_obs,
+                                    outcome: PrimaryIntakeOutcome::Ignored,
+                                });
+                            }
+                        }
+                        Err(error) => break LossReason::Protocol(error.to_string()),
+                    }
+                }
                 Err(umbriel_client::DeliveryEnd::Lagged { .. }) => break LossReason::ObserverLag,
                 Err(umbriel_client::DeliveryEnd::Source(_)) => break LossReason::Disconnected,
                 Err(umbriel_client::DeliveryEnd::DriverLost) => {
@@ -277,7 +370,23 @@ pub async fn subscribe(
                 }
             }
         };
-        publisher.publish(reducer.loss(reason));
+        let loss_update = reducer.loss(reason.clone());
+        let after = loss_update.after.clone();
+        publisher.publish(loss_update);
+        if reason != LossReason::Shutdown
+            && let Some(tap_fn) = &tap
+        {
+            tap_fn(IntakeTapEvent {
+                run_id,
+                connection,
+                at_ms: origin.elapsed().as_millis() as u64,
+                observation: None,
+                outcome: PrimaryIntakeOutcome::Lost {
+                    capture: after,
+                    reason,
+                },
+            });
+        }
         native.shutdown().await;
     });
     Ok((

@@ -75,6 +75,12 @@ pub enum UmbrielControl {
     Conditional,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum ShadowDiffMode {
+    /// Live passive capture parity comparison (single socket, single writer, zero shadow commands).
+    Observe,
+}
+
 #[derive(Debug, Clone, Args)]
 #[command(args_conflicts_with_subcommands = false)]
 pub struct LongcatCommand {
@@ -114,6 +120,15 @@ pub struct LongcatCommand {
     /// Conditional restoration and command-evidence drain budget at shutdown.
     #[arg(long, default_value = "2500", value_parser = clap::value_parser!(u64).range(1..=60000))]
     pub shutdown_timeout_ms: u64,
+    /// Opt-in live passive shadow comparator on stock Umbriel (`observe` only).
+    #[arg(long, value_enum)]
+    pub shadow_diff: Option<ShadowDiffMode>,
+    /// File path for shadow JSONL output (`longcat-shadow-mismatch`, `longcat-shadow-status`, `longcat-shadow-summary`; defaults to stderr when `--shadow-diff` is set).
+    #[arg(long)]
+    pub shadow_log: Option<PathBuf>,
+    /// Explicit opt-in bounded non-blocking wire trace recorder (JSONL replayable via `zk longcat diff`).
+    #[arg(long)]
+    pub record_trace: Option<PathBuf>,
     /// Suppress diagnostic output (errors are still returned).
     #[arg(short, long)]
     pub quiet: bool,
@@ -122,6 +137,30 @@ pub struct LongcatCommand {
 }
 
 impl LongcatCommand {
+    pub fn validate(&self) -> io::Result<()> {
+        if self.shadow_log.is_some() && self.shadow_diff.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--shadow-log requires --shadow-diff",
+            ));
+        }
+        if self.shadow_diff.is_some() || self.record_trace.is_some() {
+            if self.backend == Backend::Niri {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--shadow-diff and --record-trace are only supported on stock Umbriel backends (not --backend niri)",
+                ));
+            }
+            if self.umbriel_control == UmbrielControl::Conditional {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--shadow-diff and --record-trace are not supported with --umbriel-control conditional",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn compose(&self, config: LongcatConfig) -> io::Result<LongcatConfig> {
         compose_longcat_config(
             config,
@@ -224,6 +263,7 @@ pub async fn run_longcat(command: LongcatCommand) -> io::Result<()> {
         }
     }
     command.backend.require()?;
+    command.validate()?;
     // No global CLI defaults are merged: Longcat overrides only explicitly supplied values.
     let loaded = Config::load(None, None)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;

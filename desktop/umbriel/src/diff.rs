@@ -78,6 +78,33 @@ pub enum TraceStep {
         at_ms: u64,
         outcome: TraceCommandOutcome,
     },
+    /// Self-contained trace header recording run identity, backend, and effective
+    /// Longcat configuration.
+    Header {
+        version: u32,
+        run_id: u64,
+        backend: String,
+        #[serde(default)]
+        started_at_ms: u64,
+        #[serde(default)]
+        config: Value,
+    },
+    /// Bounded non-blocking trace recorder dropped events; replay cannot claim
+    /// parity across a missing range.
+    MissingRange {
+        at_ms: u64,
+        dropped_events: u64,
+        dropped_bytes: u64,
+    },
+    /// Clean trace shutdown marker indicating whether capture was complete.
+    End {
+        at_ms: u64,
+        complete: bool,
+        #[serde(default)]
+        dropped_events: u64,
+        #[serde(default)]
+        dropped_bytes: u64,
+    },
 }
 
 impl TraceStep {
@@ -88,7 +115,10 @@ impl TraceStep {
             | Self::Frame { at_ms, .. }
             | Self::Gap { at_ms, .. }
             | Self::Tick { at_ms }
-            | Self::CommandReceipt { at_ms, .. } => *at_ms,
+            | Self::CommandReceipt { at_ms, .. }
+            | Self::MissingRange { at_ms, .. }
+            | Self::End { at_ms, .. } => *at_ms,
+            Self::Header { started_at_ms, .. } => *started_at_ms,
         }
     }
 
@@ -98,7 +128,47 @@ impl TraceStep {
             Self::Epoch { connection, .. }
             | Self::Frame { connection, .. }
             | Self::Gap { connection, .. } => *connection,
-            Self::Tick { .. } | Self::CommandReceipt { .. } => None,
+            Self::Tick { .. }
+            | Self::CommandReceipt { .. }
+            | Self::Header { .. }
+            | Self::MissingRange { .. }
+            | Self::End { .. } => None,
+        }
+    }
+
+    /// Builds an observation-bearing [`TraceStep`] directly from a raw
+    /// [`umbriel_client::Observation`], preserving connection serial and raw
+    /// `(epoch, position)`.
+    pub fn from_observation(
+        at_ms: u64,
+        connection: Option<u64>,
+        observation: &Observation,
+    ) -> Self {
+        match observation {
+            Observation::Epoch { epoch } => Self::Epoch {
+                at_ms,
+                epoch: *epoch,
+                connection,
+            },
+            Observation::Frame {
+                epoch,
+                position,
+                bytes,
+            } => Self::Frame {
+                at_ms,
+                position: *position,
+                epoch: Some(*epoch),
+                connection,
+                family: None,
+                data: None,
+                raw: Some(String::from_utf8_lossy(bytes).into_owned()),
+            },
+            Observation::Gap { epoch, terminal } => Self::Gap {
+                at_ms,
+                epoch: Some(*epoch),
+                connection,
+                reason: Some(format!("{:?}", terminal.reason)),
+            },
         }
     }
 
@@ -153,7 +223,11 @@ impl TraceStep {
             Self::Epoch { connection, .. }
             | Self::Frame { connection, .. }
             | Self::Gap { connection, .. } => *connection = Some(serial),
-            Self::Tick { .. } | Self::CommandReceipt { .. } => {}
+            Self::Tick { .. }
+            | Self::CommandReceipt { .. }
+            | Self::Header { .. }
+            | Self::MissingRange { .. }
+            | Self::End { .. } => {}
         }
         self
     }
@@ -200,7 +274,11 @@ impl TraceStep {
                     unresolved: None,
                 },
             })),
-            Self::Tick { .. } | Self::CommandReceipt { .. } => Ok(None),
+            Self::Tick { .. }
+            | Self::CommandReceipt { .. }
+            | Self::Header { .. }
+            | Self::MissingRange { .. }
+            | Self::End { .. } => Ok(None),
         }
     }
 }
@@ -465,7 +543,7 @@ pub fn compare_captures(
 /// - `InvalidSnapshot` family health parity
 /// - `Gap` disconnect parity (`connected == false` and all seen families `Stale(Disconnected)`)
 /// - exact equality for any family that is `Current` in both arms.
-fn compare_non_ready_invariants(
+pub fn compare_non_ready_invariants(
     legacy: &DesktopCapture,
     winstate: &DesktopCapture,
     was_gap: bool,

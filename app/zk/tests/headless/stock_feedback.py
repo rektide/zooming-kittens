@@ -125,11 +125,20 @@ class Run:
         env = {k: v for k, v in os.environ.items() if not k.startswith("ZK_")}
         env["XDG_CONFIG_HOME"] = str(RUNTIME / "zk-config")
         backend = os.environ.get("ZK_LONGCAT_BACKEND", "umbriel")
+        shadow_diff = os.environ.get("ZK_LONGCAT_SHADOW_DIFF", "").strip()
+        shadow_log_env = os.environ.get("ZK_LONGCAT_SHADOW_LOG", "").strip()
+        extra_shadow = []
+        if shadow_diff:
+            self.shadow_log = Path(shadow_log_env) if shadow_log_env else (RUNTIME / f"{name}.shadow.jsonl")
+            extra_shadow = ["--shadow-diff", shadow_diff, "--shadow-log", str(self.shadow_log)]
+        else:
+            self.shadow_log = None
         self.process = subprocess.Popen([
             os.environ["ZK_TEST_BIN"], "longcat", "--backend", backend,
             "--socket", str(endpoint), "--minimum-height", "60", "--minimum-width", "60",
             "--resize-debounce-ms", str(debounce),
             "--convergence-timeout-ms", str(timeout), "--shutdown-timeout-ms", "5000",
+            *extra_shadow,
             *sizing,
         ], env=env, stdout=subprocess.PIPE, stderr=self.error, text=True)
         self.reader = threading.Thread(target=self.read, daemon=True)
@@ -189,6 +198,18 @@ class Run:
         intents = [r["key"] for r in intentions(self)]
         receipts = [r["key"] for r in self.snapshot() if r.get("type") == "longcat-edge-command"]
         assert receipts == intents, ("missing, duplicated or reordered owned receipt", receipts, intents)
+        if self.shadow_log is not None:
+            shadow_rows = [json.loads(line) for line in self.shadow_log.read_text().splitlines() if line.strip()]
+            mismatches = [r for r in shadow_rows if r.get("type") == "longcat-shadow-mismatch"]
+            assert not mismatches, (self.name, "shadow mismatches", mismatches)
+            summaries = [r for r in shadow_rows if r.get("type") == "longcat-shadow-summary"]
+            assert summaries, (self.name, "missing shadow summary", shadow_rows)
+            summary = summaries[-1]
+            assert summary["mismatches"] == 0, (self.name, summary)
+            assert summary["dropped_events"] == 0, (self.name, summary)
+            assert summary["inconclusive"] is False, (self.name, summary)
+            assert summary["compared_frames"] > 0, (self.name, summary)
+            print("shadow-summary", self.name, json.dumps(summary), flush=True)
         self.output.close()
         self.error.close()
 
