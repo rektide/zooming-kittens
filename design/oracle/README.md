@@ -6,8 +6,14 @@ resource: /design/oracle/README.md
 status: proposed
 author: model:openai/gpt-6.2-astra
 date: 2026-11-26
-updated: { at: 2026-12-22, by: "model:openai/gpt-6.3-astra" }
+updated: { at: 2026-12-26, by: "model:openai/gpt-6.3-astra" }
 sources:
+  - resource: "opencode://ses_d4e5b3e3dffe7FALlBhinV72Kz"
+    title: Connect the new placement and activity resident to the Ringweave work and its Varlink-first direction
+  - resource: file:///home/rektide/src/winstate/design/architecture/oracle-resident0.gpt63a.md
+    title: Current placement protocol and proposed combined resident
+  - resource: file:///home/rektide/src/tracing-lance/design/architecture/query-activity0.gpt63a.md
+    title: Reusable queries, episodes, subscriptions and ticket map
   - resource: "opencode://ses_d60e56530ffeQj6QarrPXGH7ch"
     title: Connect the M3 migration review to the resident service decision and measured IPC alternatives
   - resource: "opencode://ses_de8d5392fffeAq1N9nBVfnWGtH"
@@ -19,6 +25,19 @@ sources:
 ---
 
 # Shared Oracle
+
+**Current direction · `zk-oracle`.** [One resident for placement and
+activity](file:///home/rektide/src/winstate/design/architecture/oracle-resident0.gpt63a.md)
+hosts a Winstate session and exposes Varlink methods. Use [Ringweave's
+query and activity work](file:///home/rektide/src/tracing-lance/design/architecture/query-activity0.gpt63a.md)
+for intervals, dwell, replay and subscriptions, with Cap’n Web later. This
+is a fresh service design. The [split-visit experiment](file:///home/rektide/src/tracing-lance/experiments/winstate-activity/README.md)
+shows what a late reader can learn. The [placement guide](../../doc/placement.md)
+describes today's narrower, private RPC.
+
+Start with `zk-oracle-source`. `zk-oracle-varlink` and `zk-oracle-activity`
+can then proceed independently before `zk-oracle-resident` tests the
+combination. Hosting the controllers below is a separate choice.
 
 For the current Winstate remake, start with [what ZK should ask of Winstate](winstate-road0.gpt63a.md). The [Phase 1 review and Phase 2 failure cases](phase1-review0.gpt63a.md) show what worked on isolated Umbriel instances and where a controller can still act on obsolete information. In particular, the final check must see the source's installed state even when a local projection is behind.
 
