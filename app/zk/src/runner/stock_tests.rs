@@ -674,6 +674,8 @@ fn stock_is_explicit_default_and_axis_minima_are_independent() {
         config.focus_sizing,
         crate::config::FocusSizing::StickyColumns
     );
+    assert!(config.ignore_floating);
+    assert!(!config.ignore_workspace_switch);
     assert_eq!(
         command(&["--focus-sizing", "follow-focus"])
             .compose(config.clone())
@@ -681,6 +683,11 @@ fn stock_is_explicit_default_and_axis_minima_are_independent() {
             .focus_sizing,
         crate::config::FocusSizing::FollowFocus
     );
+    let flipped = command(&["--no-ignore-floating", "--ignore-workspace-switch"])
+        .compose(config.clone())
+        .unwrap();
+    assert!(!flipped.ignore_floating);
+    assert!(flipped.ignore_workspace_switch);
     assert!(command(&["--minimum-width", "0"]).compose(config).is_err());
     assert_eq!(
         command(&["--umbriel-control", "conditional"]).umbriel_control,
@@ -1684,10 +1691,7 @@ async fn repeated_superseded_refusals_exhaust_submission_budget_cleanly() {
     assert_eq!(refreshes, 0);
     let attempts = completed(&rows);
     assert_eq!(attempts.len(), 1);
-    assert_eq!(
-        attempts[0]["result"]["end"]["Limited"],
-        "SubmissionBudget"
-    );
+    assert_eq!(attempts[0]["result"]["end"]["Limited"], "SubmissionBudget");
     assert_eq!(attempts[0]["commands"].as_array().unwrap().len(), 10);
     let (intents, receipts) = intent_and_receipt_keys(&rows);
     assert_eq!(receipts, intents);
@@ -1755,7 +1759,9 @@ async fn focus_topology_and_possibly_sent_still_stop_superseded_window() {
             });
             first
                 .reply
-                .send(Transmission::Superseded("topology changed before send".into()))
+                .send(Transmission::Superseded(
+                    "topology changed before send".into(),
+                ))
                 .unwrap();
             let second = call(&mut calls).await;
             let Request::Edge(edge) = &second.request else {

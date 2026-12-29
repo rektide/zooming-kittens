@@ -139,7 +139,8 @@ fn spawn_reconnecting_peer(
                     let stop_c = Arc::clone(&stop);
                     worker_threads.push(std::thread::spawn(move || {
                         let mut line = String::new();
-                        let Ok(n) = BufReader::new(stream.try_clone().unwrap()).read_line(&mut line)
+                        let Ok(n) =
+                            BufReader::new(stream.try_clone().unwrap()).read_line(&mut line)
                         else {
                             return;
                         };
@@ -168,16 +169,10 @@ fn spawn_reconnecting_peer(
                                             win("lower", 1, 360, 300, false),
                                         ]),
                                     );
-                                    let _ = send_event(
-                                        &mut stream,
-                                        "workspaces",
-                                        json!([ws("upper")]),
-                                    );
-                                    let _ = send_event(
-                                        &mut stream,
-                                        "outputs",
-                                        json!([output_row()]),
-                                    );
+                                    let _ =
+                                        send_event(&mut stream, "workspaces", json!([ws("upper")]));
+                                    let _ =
+                                        send_event(&mut stream, "outputs", json!([output_row()]));
                                     // Wait briefly past debounce (30ms) so neutral prefs acquire, then switch focus.
                                     std::thread::sleep(Duration::from_millis(90));
                                     let _ = send_event(
@@ -208,16 +203,10 @@ fn spawn_reconnecting_peer(
                                             win("lower", 1, 360, 300, true),
                                         ]),
                                     );
-                                    let _ = send_event(
-                                        &mut stream,
-                                        "workspaces",
-                                        json!([ws("lower")]),
-                                    );
-                                    let _ = send_event(
-                                        &mut stream,
-                                        "outputs",
-                                        json!([output_row()]),
-                                    );
+                                    let _ =
+                                        send_event(&mut stream, "workspaces", json!([ws("lower")]));
+                                    let _ =
+                                        send_event(&mut stream, "outputs", json!([output_row()]));
                                     std::thread::sleep(Duration::from_millis(90));
                                     // Emit a few benign updates until zk hits --limit and closes cleanly.
                                     for step in 0..8 {
@@ -352,7 +341,11 @@ fn live_shadow_umbriel_winstate_to_legacy_with_reconnect_and_trace_round_trip() 
         assert_eq!(summary["mismatches"], json!(0), "{backend}: {summary}");
         assert_eq!(summary["dropped_events"], json!(0), "{backend}: {summary}");
         assert_eq!(summary["dropped_bytes"], json!(0), "{backend}: {summary}");
-        assert_eq!(summary["inconclusive"], json!(false), "{backend}: {summary}");
+        assert_eq!(
+            summary["inconclusive"],
+            json!(false),
+            "{backend}: {summary}"
+        );
         assert!(
             summary["compared_frames"].as_u64().unwrap() >= 6,
             "{backend}: expected >= 6 compared frames: {summary}"
@@ -376,6 +369,14 @@ fn live_shadow_umbriel_winstate_to_legacy_with_reconnect_and_trace_round_trip() 
         assert_eq!(trace_rows.first().unwrap()["type"], json!("header"));
         assert_eq!(trace_rows.first().unwrap()["version"], json!(1));
         assert_eq!(trace_rows.first().unwrap()["backend"], json!(backend));
+        assert_eq!(
+            trace_rows.first().unwrap()["config"]["ignore_floating"],
+            json!(true)
+        );
+        assert_eq!(
+            trace_rows.first().unwrap()["config"]["ignore_workspace_switch"],
+            json!(false)
+        );
         assert_eq!(trace_rows.last().unwrap()["type"], json!("end"));
         assert_eq!(trace_rows.last().unwrap()["complete"], json!(true));
         assert!(
@@ -486,8 +487,18 @@ fn shadow_defaults_to_stderr_and_unwritable_paths_never_abort_primary() {
                 ]})
             )
             .unwrap();
-            writeln!(stream, "{}", json!({"event": "workspaces", "data": [ws("upper")]})).unwrap();
-            writeln!(stream, "{}", json!({"event": "outputs", "data": [output_row()]})).unwrap();
+            writeln!(
+                stream,
+                "{}",
+                json!({"event": "workspaces", "data": [ws("upper")]})
+            )
+            .unwrap();
+            writeln!(
+                stream,
+                "{}",
+                json!({"event": "outputs", "data": [output_row()]})
+            )
+            .unwrap();
             stream.flush().unwrap();
             std::thread::sleep(Duration::from_millis(150));
         }
@@ -509,7 +520,11 @@ fn shadow_defaults_to_stderr_and_unwritable_paths_never_abort_primary() {
             "observe",
         ],
     );
-    assert!(out1.status.success(), "stderr={}", String::from_utf8_lossy(&out1.stderr));
+    assert!(
+        out1.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
     let stderr_rows = parse_jsonl(&String::from_utf8(out1.stderr).unwrap());
     let summary = stderr_rows
         .iter()
@@ -570,7 +585,10 @@ fn cli_and_systemd_reject_invalid_shadow_and_trace_combinations() {
         );
         assert!(!out.status.success());
         let err = String::from_utf8(out.stderr).unwrap();
-        assert!(err.contains("InvalidInput") || err.contains("not --backend niri"), "{err}");
+        assert!(
+            err.contains("InvalidInput") || err.contains("not --backend niri"),
+            "{err}"
+        );
 
         let sys_out = run_zk(
             dir.path(),
@@ -636,9 +654,11 @@ fn cli_and_systemd_reject_invalid_shadow_and_trace_combinations() {
         ],
     );
     assert!(!log_only.status.success());
-    assert!(String::from_utf8(log_only.stderr)
-        .unwrap()
-        .contains("--shadow-log requires --shadow-diff"));
+    assert!(
+        String::from_utf8(log_only.stderr)
+            .unwrap()
+            .contains("--shadow-log requires --shadow-diff")
+    );
 
     // 4. Valid generate-systemd preserves --shadow-diff, --shadow-log, --record-trace.
     let ok_sys = run_zk(

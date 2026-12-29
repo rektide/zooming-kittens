@@ -126,10 +126,7 @@ fn render_service(
         args.extend(["--shadow-diff".to_owned(), mode_name]);
     }
     if let Some(shadow_log) = &longcat.shadow_log {
-        args.extend([
-            "--shadow-log".to_owned(),
-            path_text(shadow_log)?.to_owned(),
-        ]);
+        args.extend(["--shadow-log".to_owned(), path_text(shadow_log)?.to_owned()]);
     }
     if let Some(record_trace) = &longcat.record_trace {
         args.extend([
@@ -184,6 +181,12 @@ fn render_service(
         if let Some(value) = value {
             args.extend([flag.to_owned(), value]);
         }
+    }
+    if let Some(value) = longcat.resolved_ignore_floating() {
+        args.push(format!("--ignore-floating={value}"));
+    }
+    if let Some(value) = longcat.resolved_ignore_workspace_switch() {
+        args.push(format!("--ignore-workspace-switch={value}"));
     }
     if longcat.dry_run {
         args.push("--dry-run".to_owned());

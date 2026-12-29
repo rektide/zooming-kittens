@@ -150,6 +150,48 @@ enum CliSubcommand {
             help = "Focus-triggered zoom policy (default: follow-focus; sticky-columns only adjusts on row moves within a column)"
         )]
         zoom_focus_sizing: Option<FocusSizing>,
+
+        #[arg(
+            long,
+            visible_alias = "ignore-floating",
+            num_args = 0..=1,
+            default_missing_value = "true",
+            require_equals = true,
+            value_name = "BOOL",
+            overrides_with = "zoom_no_ignore_floating",
+            help = "Hold font sizes while a floating or scratchpad window is focused (default: false)"
+        )]
+        zoom_ignore_floating: Option<bool>,
+
+        #[arg(
+            long = "zoom-no-ignore-floating",
+            visible_alias = "no-ignore-floating",
+            action = clap::ArgAction::SetTrue,
+            overrides_with = "zoom_ignore_floating",
+            help = "Disable the floating-window zoom guard"
+        )]
+        zoom_no_ignore_floating: bool,
+
+        #[arg(
+            long,
+            visible_alias = "ignore-workspace-switch",
+            num_args = 0..=1,
+            default_missing_value = "true",
+            require_equals = true,
+            value_name = "BOOL",
+            overrides_with = "zoom_no_ignore_workspace_switch",
+            help = "Hold font sizes across workspace switches until focus moves within the destination workspace (default: false)"
+        )]
+        zoom_ignore_workspace_switch: Option<bool>,
+
+        #[arg(
+            long = "zoom-no-ignore-workspace-switch",
+            visible_alias = "no-ignore-workspace-switch",
+            action = clap::ArgAction::SetTrue,
+            overrides_with = "zoom_ignore_workspace_switch",
+            help = "Disable the workspace-switch zoom guard"
+        )]
+        zoom_no_ignore_workspace_switch: bool,
     },
     #[cfg_attr(feature = "kitty", command(subcommand))]
     #[command(about = "Manually control kitty font sizes")]
@@ -234,11 +276,64 @@ struct Args {
     )]
     zoom_focus_sizing: Option<FocusSizing>,
 
+    #[arg(
+        long,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        require_equals = true,
+        value_name = "BOOL",
+        overrides_with = "zoom_no_ignore_floating",
+        help = "Hold font sizes while a floating or scratchpad window is focused (default: false)"
+    )]
+    zoom_ignore_floating: Option<bool>,
+
+    #[arg(
+        long = "zoom-no-ignore-floating",
+        action = clap::ArgAction::SetTrue,
+        overrides_with = "zoom_ignore_floating",
+        help = "Disable the floating-window zoom guard"
+    )]
+    zoom_no_ignore_floating: bool,
+
+    #[arg(
+        long,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        require_equals = true,
+        value_name = "BOOL",
+        overrides_with = "zoom_no_ignore_workspace_switch",
+        help = "Hold font sizes across workspace switches until focus moves within the destination workspace (default: false)"
+    )]
+    zoom_ignore_workspace_switch: Option<bool>,
+
+    #[arg(
+        long = "zoom-no-ignore-workspace-switch",
+        action = clap::ArgAction::SetTrue,
+        overrides_with = "zoom_ignore_workspace_switch",
+        help = "Disable the workspace-switch zoom guard"
+    )]
+    zoom_no_ignore_workspace_switch: bool,
+
     #[command(subcommand)]
     command: Option<CliSubcommand>,
 }
 
+fn resolve_bool_flag(flag: Option<bool>, negated: bool) -> Option<bool> {
+    if negated { Some(false) } else { flag }
+}
+
 impl Args {
+    fn resolved_zoom_ignore_floating(&self) -> Option<bool> {
+        resolve_bool_flag(self.zoom_ignore_floating, self.zoom_no_ignore_floating)
+    }
+
+    fn resolved_zoom_ignore_workspace_switch(&self) -> Option<bool> {
+        resolve_bool_flag(
+            self.zoom_ignore_workspace_switch,
+            self.zoom_no_ignore_workspace_switch,
+        )
+    }
+
     /// Convert to CliArgs for config loading
     fn to_cli_args(&self) -> CliArgs {
         CliArgs {
@@ -256,6 +351,8 @@ impl Args {
     fn to_zoom_args(&self) -> CliZoomArgs {
         CliZoomArgs {
             focus_sizing: self.zoom_focus_sizing,
+            ignore_floating: self.resolved_zoom_ignore_floating(),
+            ignore_workspace_switch: self.resolved_zoom_ignore_workspace_switch(),
             absolute: self.zoom_absolute,
             additive: self.zoom_additive,
             multiplicative: self.zoom_multiplicative,
@@ -324,6 +421,9 @@ async fn main() -> std::io::Result<()> {
         return Ok(());
     }
 
+    let top_zoom_ignore_floating = args.resolved_zoom_ignore_floating();
+    let top_zoom_ignore_workspace_switch = args.resolved_zoom_ignore_workspace_switch();
+
     if let Some(CliSubcommand::Zoomer {
         backend,
         app_id: zoomer_app_id,
@@ -333,10 +433,21 @@ async fn main() -> std::io::Result<()> {
         zoom_multiplicative,
         zoom_step_size,
         zoom_focus_sizing,
+        zoom_ignore_floating,
+        zoom_no_ignore_floating,
+        zoom_ignore_workspace_switch,
+        zoom_no_ignore_workspace_switch,
     }) = args.command
     {
         let zoom_args = CliZoomArgs {
             focus_sizing: zoom_focus_sizing.or(args.zoom_focus_sizing),
+            ignore_floating: resolve_bool_flag(zoom_ignore_floating, zoom_no_ignore_floating)
+                .or(top_zoom_ignore_floating),
+            ignore_workspace_switch: resolve_bool_flag(
+                zoom_ignore_workspace_switch,
+                zoom_no_ignore_workspace_switch,
+            )
+            .or(top_zoom_ignore_workspace_switch),
             absolute: zoom_absolute,
             additive: zoom_additive,
             multiplicative: zoom_multiplicative,
@@ -448,5 +559,120 @@ mod cli_tests {
             Some(FocusSizing::StickyColumns)
         );
         assert!(Args::try_parse_from(["zk", "zoomer", "--zoom-focus-sizing", "nope"]).is_err());
+    }
+
+    #[test]
+    fn clap_definition_passes_debug_assert_and_parses_trigger_guard_flags() {
+        use clap::CommandFactory;
+        Args::command().debug_assert();
+
+        // Top-level flag MUST NOT swallow the `zoomer` subcommand name.
+        let top_with_sub = Args::try_parse_from([
+            "zk",
+            "--zoom-ignore-floating",
+            "--zoom-ignore-workspace-switch",
+            "zoomer",
+        ])
+        .unwrap();
+        assert_eq!(top_with_sub.resolved_zoom_ignore_floating(), Some(true));
+        assert_eq!(
+            top_with_sub.resolved_zoom_ignore_workspace_switch(),
+            Some(true)
+        );
+        assert!(matches!(
+            top_with_sub.command,
+            Some(CliSubcommand::Zoomer {
+                zoom_ignore_floating: None,
+                zoom_no_ignore_floating: false,
+                zoom_ignore_workspace_switch: None,
+                zoom_no_ignore_workspace_switch: false,
+                ..
+            })
+        ));
+
+        // Subcommand aliases and negated forms override top-level and each other.
+        let aliases = Args::try_parse_from([
+            "zk",
+            "zoomer",
+            "--ignore-floating=false",
+            "--ignore-workspace-switch",
+        ])
+        .unwrap();
+        let Some(CliSubcommand::Zoomer {
+            zoom_ignore_floating,
+            zoom_no_ignore_floating,
+            zoom_ignore_workspace_switch,
+            zoom_no_ignore_workspace_switch,
+            ..
+        }) = aliases.command
+        else {
+            panic!("expected zoomer subcommand");
+        };
+        assert_eq!(
+            resolve_bool_flag(zoom_ignore_floating, zoom_no_ignore_floating),
+            Some(false)
+        );
+        assert_eq!(
+            resolve_bool_flag(
+                zoom_ignore_workspace_switch,
+                zoom_no_ignore_workspace_switch
+            ),
+            Some(true)
+        );
+
+        let negated = Args::try_parse_from([
+            "zk",
+            "zoomer",
+            "--ignore-floating",
+            "--no-ignore-floating",
+            "--zoom-ignore-workspace-switch=true",
+            "--no-ignore-workspace-switch",
+        ])
+        .unwrap();
+        let Some(CliSubcommand::Zoomer {
+            zoom_ignore_floating,
+            zoom_no_ignore_floating,
+            zoom_ignore_workspace_switch,
+            zoom_no_ignore_workspace_switch,
+            ..
+        }) = negated.command
+        else {
+            panic!("expected zoomer subcommand");
+        };
+        assert_eq!(
+            resolve_bool_flag(zoom_ignore_floating, zoom_no_ignore_floating),
+            Some(false)
+        );
+        assert_eq!(
+            resolve_bool_flag(
+                zoom_ignore_workspace_switch,
+                zoom_no_ignore_workspace_switch
+            ),
+            Some(false)
+        );
+
+        // Positional trace in `zk longcat diff` MUST NOT be swallowed.
+        let diff = Args::try_parse_from([
+            "zk",
+            "longcat",
+            "diff",
+            "--ignore-floating",
+            "--ignore-workspace-switch",
+            "trace.jsonl",
+        ])
+        .unwrap();
+        let Some(CliSubcommand::Longcat(longcat)) = diff.command else {
+            panic!("expected longcat subcommand");
+        };
+        let Some(commands::longcat::LongcatSubcommand::Diff(diff_args)) = longcat.subcommand else {
+            panic!("expected longcat diff subcommand");
+        };
+        assert_eq!(diff_args.trace, std::path::PathBuf::from("trace.jsonl"));
+        assert_eq!(diff_args.resolved_ignore_floating(), Some(true));
+        assert_eq!(diff_args.resolved_ignore_workspace_switch(), Some(true));
+
+        // Invalid bool value is rejected.
+        assert!(Args::try_parse_from(["zk", "zoomer", "--ignore-floating=bogus"]).is_err());
+        assert!(Args::try_parse_from(["zk", "longcat", "--ignore-floating=bogus"]).is_err());
     }
 }

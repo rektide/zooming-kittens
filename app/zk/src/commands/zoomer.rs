@@ -65,6 +65,11 @@ pub async fn run_zoomer(
     if verbosity.log_window_events() {
         eprintln!("Starting zoomer for app_id: {}", app_id);
         eprintln!("Focus sizing: {}", config.zoom.focus_sizing.as_str());
+        eprintln!("Ignore floating: {}", config.zoom.ignore_floating);
+        eprintln!(
+            "Ignore workspace switch: {}",
+            config.zoom.ignore_workspace_switch
+        );
         if let Some(zoom_type) = config.zoom.active_type() {
             match zoom_type {
                 crate::config::ZoomType::Absolute => {

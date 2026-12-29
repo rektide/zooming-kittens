@@ -112,9 +112,28 @@ fn zoomer_backend_cli_is_available_even_without_its_features() {
     assert!(text.contains("--backend"), "{text}");
     assert!(text.contains("niri") && text.contains("umbriel"), "{text}");
     assert!(text.contains("--zoom-focus-sizing"), "{text}");
+    assert!(text.contains("--zoom-ignore-floating"), "{text}");
+    assert!(text.contains("--zoom-no-ignore-floating"), "{text}");
+    assert!(text.contains("--zoom-ignore-workspace-switch"), "{text}");
+    assert!(text.contains("--zoom-no-ignore-workspace-switch"), "{text}");
     assert!(
         text.contains("sticky-columns") && text.contains("follow-focus"),
         "{text}"
+    );
+    let longcat_help = invoke(&["longcat", "--help"]);
+    let longcat_text = String::from_utf8(longcat_help.stdout).unwrap();
+    assert!(longcat_text.contains("--ignore-floating"), "{longcat_text}");
+    assert!(
+        longcat_text.contains("--no-ignore-floating"),
+        "{longcat_text}"
+    );
+    assert!(
+        longcat_text.contains("--ignore-workspace-switch"),
+        "{longcat_text}"
+    );
+    assert!(
+        longcat_text.contains("--no-ignore-workspace-switch"),
+        "{longcat_text}"
     );
     let invalid = invoke(&["zoomer", "--backend", "guess"]);
     assert!(!invalid.status.success());
@@ -127,6 +146,13 @@ fn zoomer_backend_cli_is_available_even_without_its_features() {
     assert!(!invalid_policy.status.success());
     assert!(
         String::from_utf8(invalid_policy.stderr)
+            .unwrap()
+            .contains("invalid value")
+    );
+    let invalid_bool = invoke(&["zoomer", "--ignore-floating=guess"]);
+    assert!(!invalid_bool.status.success());
+    assert!(
+        String::from_utf8(invalid_bool.stderr)
             .unwrap()
             .contains("invalid value")
     );

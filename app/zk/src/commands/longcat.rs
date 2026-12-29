@@ -15,6 +15,40 @@ pub struct LongcatDiffArgs {
     /// Stock Umbriel sizing policy (default from config: sticky-columns).
     #[arg(long, value_enum)]
     pub focus_sizing: Option<FocusSizing>,
+    /// Pause automatic sizing while a floating or scratchpad window is focused (default from config: true).
+    #[arg(
+        long,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        require_equals = true,
+        value_name = "BOOL",
+        overrides_with = "no_ignore_floating"
+    )]
+    pub ignore_floating: Option<bool>,
+    /// Disable the floating-window sizing guard.
+    #[arg(
+        long = "no-ignore-floating",
+        action = clap::ArgAction::SetTrue,
+        overrides_with = "ignore_floating"
+    )]
+    pub no_ignore_floating: bool,
+    /// Hold sizing across workspace switches until focus moves within the destination workspace (default from config: false).
+    #[arg(
+        long,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        require_equals = true,
+        value_name = "BOOL",
+        overrides_with = "no_ignore_workspace_switch"
+    )]
+    pub ignore_workspace_switch: Option<bool>,
+    /// Disable the workspace-switch sizing guard.
+    #[arg(
+        long = "no-ignore-workspace-switch",
+        action = clap::ArgAction::SetTrue,
+        overrides_with = "ignore_workspace_switch"
+    )]
+    pub no_ignore_workspace_switch: bool,
     /// Minimum height for any window in pixels.
     #[arg(long)]
     pub minimum_height: Option<i32>,
@@ -107,6 +141,40 @@ pub struct LongcatCommand {
     /// Stock Umbriel sizing policy (default: sticky-columns).
     #[arg(long, value_enum)]
     pub focus_sizing: Option<FocusSizing>,
+    /// Pause automatic sizing while a floating or scratchpad window is focused (default: true).
+    #[arg(
+        long,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        require_equals = true,
+        value_name = "BOOL",
+        overrides_with = "no_ignore_floating"
+    )]
+    pub ignore_floating: Option<bool>,
+    /// Disable the floating-window sizing guard.
+    #[arg(
+        long = "no-ignore-floating",
+        action = clap::ArgAction::SetTrue,
+        overrides_with = "ignore_floating"
+    )]
+    pub no_ignore_floating: bool,
+    /// Hold sizing across workspace switches until focus moves within the destination workspace (default: false).
+    #[arg(
+        long,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        require_equals = true,
+        value_name = "BOOL",
+        overrides_with = "no_ignore_workspace_switch"
+    )]
+    pub ignore_workspace_switch: Option<bool>,
+    /// Disable the workspace-switch sizing guard.
+    #[arg(
+        long = "no-ignore-workspace-switch",
+        action = clap::ArgAction::SetTrue,
+        overrides_with = "ignore_workspace_switch"
+    )]
+    pub no_ignore_workspace_switch: bool,
     /// Quiet interval before stock acquisition or resize guidance.
     #[arg(long)]
     pub resize_debounce_ms: Option<u64>,
@@ -132,7 +200,35 @@ pub struct LongcatCommand {
     pub verbose_count: u8,
 }
 
+fn resolve_bool_flag(flag: Option<bool>, negated: bool) -> Option<bool> {
+    if negated { Some(false) } else { flag }
+}
+
+impl LongcatDiffArgs {
+    pub fn resolved_ignore_floating(&self) -> Option<bool> {
+        resolve_bool_flag(self.ignore_floating, self.no_ignore_floating)
+    }
+
+    pub fn resolved_ignore_workspace_switch(&self) -> Option<bool> {
+        resolve_bool_flag(
+            self.ignore_workspace_switch,
+            self.no_ignore_workspace_switch,
+        )
+    }
+}
+
 impl LongcatCommand {
+    pub fn resolved_ignore_floating(&self) -> Option<bool> {
+        resolve_bool_flag(self.ignore_floating, self.no_ignore_floating)
+    }
+
+    pub fn resolved_ignore_workspace_switch(&self) -> Option<bool> {
+        resolve_bool_flag(
+            self.ignore_workspace_switch,
+            self.no_ignore_workspace_switch,
+        )
+    }
+
     pub fn validate(&self) -> io::Result<()> {
         if self.shadow_log.is_some() && self.shadow_diff.is_none() {
             return Err(io::Error::new(
@@ -161,6 +257,8 @@ impl LongcatCommand {
         compose_longcat_config(
             config,
             self.focus_sizing,
+            self.resolved_ignore_floating(),
+            self.resolved_ignore_workspace_switch(),
             self.active_height_proportion,
             self.other_height_proportion,
             self.minimum_height,
@@ -170,9 +268,12 @@ impl LongcatCommand {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compose_longcat_config(
     mut config: LongcatConfig,
     focus_sizing: Option<FocusSizing>,
+    ignore_floating: Option<bool>,
+    ignore_workspace_switch: Option<bool>,
     active_height_proportion: Option<f64>,
     other_height_proportion: Option<f64>,
     minimum_height: Option<i32>,
@@ -181,6 +282,12 @@ fn compose_longcat_config(
 ) -> io::Result<LongcatConfig> {
     if let Some(value) = focus_sizing {
         config.focus_sizing = value;
+    }
+    if let Some(value) = ignore_floating {
+        config.ignore_floating = value;
+    }
+    if let Some(value) = ignore_workspace_switch {
+        config.ignore_workspace_switch = value;
     }
     if let Some(value) = active_height_proportion {
         config.active_height_proportion = value;
@@ -223,13 +330,19 @@ fn compose_longcat_config(
 }
 
 pub async fn run_longcat(command: LongcatCommand) -> io::Result<()> {
-    if let Some(LongcatSubcommand::Diff(diff_args)) = command.subcommand {
+    if let Some(LongcatSubcommand::Diff(ref diff_args)) = command.subcommand {
         crate::require_feature(cfg!(feature = "umbriel"), "umbriel")?;
         let loaded = Config::load(None, None)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
         let config = compose_longcat_config(
             loaded.longcat,
             diff_args.focus_sizing.or(command.focus_sizing),
+            diff_args
+                .resolved_ignore_floating()
+                .or(command.resolved_ignore_floating()),
+            diff_args
+                .resolved_ignore_workspace_switch()
+                .or(command.resolved_ignore_workspace_switch()),
             diff_args
                 .active_height_proportion
                 .or(command.active_height_proportion),

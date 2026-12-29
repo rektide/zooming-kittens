@@ -344,7 +344,10 @@ impl JsonlSink {
                 failed: false,
             },
             Err(err) => {
-                let _ = writeln!(io::stderr(), "zk {label} sink open failed (isolated): {err}");
+                let _ = writeln!(
+                    io::stderr(),
+                    "zk {label} sink open failed (isolated): {err}"
+                );
                 Self {
                     writer: None,
                     failed: true,
@@ -368,7 +371,10 @@ impl JsonlSink {
         if let Err(err) = res {
             self.failed = true;
             self.writer = None;
-            let _ = writeln!(io::stderr(), "zk {label} sink write failed (isolated): {err}");
+            let _ = writeln!(
+                io::stderr(),
+                "zk {label} sink write failed (isolated): {err}"
+            );
             return false;
         }
         true
@@ -449,6 +455,8 @@ impl LiveObservationSession {
         let trace_target = trace_path.map(SinkTarget::File);
         let config_json = json!({
             "focus_sizing": format!("{:?}", config.focus_sizing),
+            "ignore_floating": config.ignore_floating,
+            "ignore_workspace_switch": config.ignore_workspace_switch,
             "active_height_proportion": config.active_height_proportion,
             "other_height_proportion": config.other_height_proportion,
             "minimum_height": config.minimum_height,
@@ -569,12 +577,9 @@ impl LiveObservationSession {
                             let bytes = approx_observation_bytes(Some(obs));
                             let _ = tx.try_push(step, bytes);
                         } else if let PrimaryIntakeOutcome::Lost { reason, .. } = &event.outcome {
-                            let step = TraceStep::gap(
-                                event.at_ms,
-                                None,
-                                Some(format!("{reason:?}")),
-                            )
-                            .with_connection(event.connection);
+                            let step =
+                                TraceStep::gap(event.at_ms, None, Some(format!("{reason:?}")))
+                                    .with_connection(event.connection);
                             let _ = tx.try_push(step, 256);
                         }
                     }
@@ -592,11 +597,8 @@ impl LiveObservationSession {
                 let driver_tap = RawObservationTap::new(move |rec: RawTapRecord| {
                     if let Some(tx) = &driver_trace {
                         if let Some(obs) = &rec.observation {
-                            let step = TraceStep::from_observation(
-                                rec.at_ms,
-                                Some(rec.connection),
-                                obs,
-                            );
+                            let step =
+                                TraceStep::from_observation(rec.at_ms, Some(rec.connection), obs);
                             let bytes = approx_observation_bytes(Some(obs));
                             let _ = tx.try_push(step, bytes);
                         } else if let RawTapOutcome::Gap { message, .. } = &rec.outcome {
@@ -988,13 +990,7 @@ fn run_shadow_thread(
                     return;
                 }
                 engine.handle_input(
-                    input,
-                    at_ms,
-                    &budget,
-                    &mut stats,
-                    &mut sink,
-                    run_id,
-                    direction,
+                    input, at_ms, &budget, &mut stats, &mut sink, run_id, direction,
                 );
                 if sink.failed {
                     budget.mark_closed();
@@ -1087,10 +1083,8 @@ impl LegacyToWinstateShadow {
                 && budget.dropped().0 == stats.dropped_at_gap
             {
                 let synced_epoch = primary_cap.scope.epoch.0.max(1);
-                self.winstate = WinstateStockReducer::new_at_epoch(
-                    self.source_id.clone(),
-                    synced_epoch,
-                );
+                self.winstate =
+                    WinstateStockReducer::new_at_epoch(self.source_id.clone(), synced_epoch);
                 self.logical_epoch = synced_epoch;
                 self.current_connection = Some(event.connection);
                 self.current_raw_epoch = Some(*raw_ep);
@@ -1250,11 +1244,7 @@ impl LegacyToWinstateShadow {
                         raw_position,
                         self.logical_epoch,
                         "intake_outcome",
-                        &[CaptureMismatch::new(
-                            "ignored_frame",
-                            "Ignored",
-                            "Updated",
-                        )],
+                        &[CaptureMismatch::new("ignored_frame", "Ignored", "Updated")],
                     );
                 }
             }
@@ -1511,7 +1501,8 @@ impl WinstateToLegacyShadow {
                         break;
                     }
                     let replace_attach = self.attach_by_seq.remove(&rseq).expect("checked");
-                    let obs_attach = oseq.map(|os| self.attach_by_seq.remove(&os).expect("checked"));
+                    let obs_attach =
+                        oseq.map(|os| self.attach_by_seq.remove(&os).expect("checked"));
                     let rec = self.pending_driver.pop_front().expect("front");
                     self.process_sequenced(
                         rec,
@@ -1663,11 +1654,7 @@ impl WinstateToLegacyShadow {
     ) {
         let now = Duration::from_millis(rec.at_ms);
         let (raw_epoch, raw_position) = obs_coords(rec.observation.as_ref());
-        let primary_cap = obs_attach
-            .as_ref()
-            .unwrap_or(&attach)
-            .capture()
-            .clone();
+        let primary_cap = obs_attach.as_ref().unwrap_or(&attach).capture().clone();
         self.latest_primary = primary_cap.clone();
 
         let was_gap = match &rec.outcome {
@@ -1778,7 +1765,8 @@ impl WinstateToLegacyShadow {
         let needs_new_interval = force_new_interval
             || self.awaiting_new_interval
             || conn_changed
-            || (self.logical_epoch > 0 && self.current_raw_epoch.is_some_and(|prev| raw_ep != prev));
+            || (self.logical_epoch > 0
+                && self.current_raw_epoch.is_some_and(|prev| raw_ep != prev));
         if self.logical_epoch == 0 {
             self.logical_epoch = raw_ep;
             self.current_connection = Some(connection);
@@ -1947,7 +1935,10 @@ mod tests {
         // while verifying primary never blocks and retained_bytes stays strictly <= 32 KiB.
         let mut max_retained = 0usize;
         let epoch_obs = Observation::Epoch { epoch: 1 };
-        let upd = primary.apply(Duration::ZERO, epoch_obs.clone()).unwrap().unwrap();
+        let upd = primary
+            .apply(Duration::ZERO, epoch_obs.clone())
+            .unwrap()
+            .unwrap();
         tap(IntakeTapEvent {
             run_id,
             connection: 1,
@@ -1957,7 +1948,10 @@ mod tests {
         });
 
         let ws_obs = frame_obs(1, 1, "workspaces", json!([sample_workspace()]));
-        let upd = primary.apply(Duration::from_millis(1), ws_obs.clone()).unwrap().unwrap();
+        let upd = primary
+            .apply(Duration::from_millis(1), ws_obs.clone())
+            .unwrap()
+            .unwrap();
         tap(IntakeTapEvent {
             run_id,
             connection: 1,
@@ -1967,7 +1961,10 @@ mod tests {
         });
 
         let out_obs = frame_obs(1, 2, "outputs", json!([sample_output()]));
-        let upd = primary.apply(Duration::from_millis(2), out_obs.clone()).unwrap().unwrap();
+        let upd = primary
+            .apply(Duration::from_millis(2), out_obs.clone())
+            .unwrap()
+            .unwrap();
         tap(IntakeTapEvent {
             run_id,
             connection: 1,
@@ -1987,7 +1984,10 @@ mod tests {
                 sample_window("lower", 1, 360, 300, false),
             ]),
         );
-        let upd = primary.apply(Duration::from_millis(3), win_obs.clone()).unwrap().unwrap();
+        let upd = primary
+            .apply(Duration::from_millis(3), win_obs.clone())
+            .unwrap()
+            .unwrap();
         let mut perturbed = (*upd.after).clone();
         perturbed.active_window = None;
         tap(IntakeTapEvent {
@@ -2008,7 +2008,10 @@ mod tests {
                     .wait_timeout(e, deadline.saturating_duration_since(Instant::now()))
                     .unwrap();
                 e = guard;
-                assert!(!res.timed_out(), "shadow thread never entered blocking sink");
+                assert!(
+                    !res.timed_out(),
+                    "shadow thread never entered blocking sink"
+                );
             }
         }
 
@@ -2117,7 +2120,10 @@ mod tests {
         let run_id = session.run_id();
         for (pos, obs) in [
             (0, Observation::Epoch { epoch: 1 }),
-            (1, frame_obs(1, 1, "workspaces", json!([sample_workspace()]))),
+            (
+                1,
+                frame_obs(1, 1, "workspaces", json!([sample_workspace()])),
+            ),
             (2, frame_obs(1, 2, "outputs", json!([sample_output()]))),
             (
                 3,
@@ -2185,11 +2191,22 @@ mod tests {
 
         let frames = [
             (0u64, Observation::Epoch { epoch: 1 }),
-            (10, frame_obs(1, 1, "windows", json!([
-                sample_window("upper", 0, 40, 300, true),
-                sample_window("lower", 1, 360, 300, false),
-            ]))),
-            (20, frame_obs(1, 2, "workspaces", json!([sample_workspace()]))),
+            (
+                10,
+                frame_obs(
+                    1,
+                    1,
+                    "windows",
+                    json!([
+                        sample_window("upper", 0, 40, 300, true),
+                        sample_window("lower", 1, 360, 300, false),
+                    ]),
+                ),
+            ),
+            (
+                20,
+                frame_obs(1, 2, "workspaces", json!([sample_workspace()])),
+            ),
             (30, frame_obs(1, 3, "outputs", json!([sample_output()]))),
         ];
         for (i, (at_ms, obs)) in frames.into_iter().enumerate() {
@@ -2276,11 +2293,24 @@ mod tests {
         });
 
         let frames = [
-            (2u64, 10u64, frame_obs(1, 1, "windows", json!([
-                sample_window("upper", 0, 40, 300, true),
-                sample_window("lower", 1, 360, 300, false),
-            ]))),
-            (3, 20, frame_obs(1, 2, "workspaces", json!([sample_workspace()]))),
+            (
+                2u64,
+                10u64,
+                frame_obs(
+                    1,
+                    1,
+                    "windows",
+                    json!([
+                        sample_window("upper", 0, 40, 300, true),
+                        sample_window("lower", 1, 360, 300, false),
+                    ]),
+                ),
+            ),
+            (
+                3,
+                20,
+                frame_obs(1, 2, "workspaces", json!([sample_workspace()])),
+            ),
             (4, 30, frame_obs(1, 3, "outputs", json!([sample_output()]))),
         ];
 
@@ -2380,7 +2410,11 @@ mod tests {
         let mut session = LiveObservationSession::start_inner(
             ShadowDirection::LegacyToWinstate,
             "umbriel",
-            json!({"focus_sizing": "StickyColumns"}),
+            json!({
+                "focus_sizing": "StickyColumns",
+                "ignore_floating": true,
+                "ignore_workspace_switch": false,
+            }),
             None,
             Some(SinkTarget::Custom(Box::new(blocking))),
             8,
@@ -2422,7 +2456,10 @@ mod tests {
             });
             max_retained = max_retained.max(trace_budget.retained_bytes());
         }
-        assert!(max_retained <= 16 * 1024, "trace byte cap exceeded: {max_retained}");
+        assert!(
+            max_retained <= 16 * 1024,
+            "trace byte cap exceeded: {max_retained}"
+        );
         assert!(trace_budget.dropped().0 > 0);
 
         drop(tap);

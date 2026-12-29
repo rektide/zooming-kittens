@@ -104,12 +104,71 @@ fn longcat_services_select_native_session_and_preserve_sizing_arguments() {
             );
         }
         assert!(unit.contains("\"--dry-run\" \"--quiet\" \"-vv\""));
+        assert!(!unit.contains("--ignore-floating"), "{unit}");
+        assert!(!unit.contains("--ignore-workspace-switch"), "{unit}");
         assert!(unit.contains("ExecStart=:\""));
         assert!(unit.contains("KillSignal=SIGINT\nTimeoutStopSec=70000ms\n"));
         assert!(unit.contains("Restart=on-failure\n"));
         assert!(!unit.contains("niri.target"));
         assert!(!unit.contains("zoomer"));
     }
+}
+
+#[test]
+fn longcat_services_round_trip_explicit_trigger_guard_flags_only_when_set() {
+    let backend = if cfg!(feature = "umbriel") {
+        "umbriel"
+    } else if cfg!(feature = "niri") {
+        "niri"
+    } else {
+        return;
+    };
+
+    let omitted = text(invoke(&[
+        "generate-systemd",
+        "--output",
+        "longcat",
+        "--backend",
+        backend,
+    ]));
+    assert!(!omitted.contains("--ignore-floating"), "{omitted}");
+    assert!(!omitted.contains("--ignore-workspace-switch"), "{omitted}");
+
+    let disabled_and_enabled = text(invoke(&[
+        "generate-systemd",
+        "--output",
+        "longcat",
+        "--backend",
+        backend,
+        "--no-ignore-floating",
+        "--ignore-workspace-switch",
+    ]));
+    assert!(
+        disabled_and_enabled.contains("\"--ignore-floating=false\""),
+        "{disabled_and_enabled}"
+    );
+    assert!(
+        disabled_and_enabled.contains("\"--ignore-workspace-switch=true\""),
+        "{disabled_and_enabled}"
+    );
+
+    let explicit_values = text(invoke(&[
+        "generate-systemd",
+        "--output",
+        "longcat",
+        "--backend",
+        backend,
+        "--ignore-floating=true",
+        "--no-ignore-workspace-switch",
+    ]));
+    assert!(
+        explicit_values.contains("\"--ignore-floating=true\""),
+        "{explicit_values}"
+    );
+    assert!(
+        explicit_values.contains("\"--ignore-workspace-switch=false\""),
+        "{explicit_values}"
+    );
 }
 
 #[test]

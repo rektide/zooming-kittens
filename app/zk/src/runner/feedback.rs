@@ -4,7 +4,9 @@ use crate::config::{FocusSizing, LongcatConfig};
 use std::{collections::BTreeMap, io};
 use zk_desktop as d;
 use zk_longcat::{self as p, feedback::*};
-use zk_umbriel::geometry::{CancelOutcome, FrozenGeometry, MotionId, PositionResponse, TimerAction};
+use zk_umbriel::geometry::{
+    CancelOutcome, FrozenGeometry, MotionId, PositionResponse, TimerAction,
+};
 
 fn source(scope: &d::Scope) -> p::Source {
     p::Source {
@@ -843,6 +845,8 @@ impl Control {
     ) -> serde_json::Value {
         serde_json::json!({"type":"longcat-feedback", "preview":preview,
             "focus_sizing":self.config.focus_sizing,
+            "ignore_floating":self.config.ignore_floating,
+            "ignore_workspace_switch":self.config.ignore_workspace_switch,
             "source":format!("{:?}",c.scope), "version":c.version.0, "ready":self.usable(c),
             "health":format!("windows={:?}, workspaces={:?}, outputs={:?}",c.windows_status,c.workspaces_status,c.outputs_status),
             "capability":"stock qualified internal edges; inferred geometry; no atomic/exact restore",

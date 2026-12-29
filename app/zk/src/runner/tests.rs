@@ -22,6 +22,8 @@ fn cli_defaults_are_optional_overrides_and_weights_normalize() {
     assert_eq!(command.minimum_height, None);
     let configured = LongcatConfig {
         focus_sizing: Default::default(),
+        ignore_floating: false,
+        ignore_workspace_switch: true,
         active_height_proportion: 3.0,
         other_height_proportion: 2.0,
         minimum_height: 91,
@@ -29,6 +31,8 @@ fn cli_defaults_are_optional_overrides_and_weights_normalize() {
         resize_debounce_ms: 777,
     };
     let config = command.compose(configured).unwrap();
+    assert!(!config.ignore_floating);
+    assert!(config.ignore_workspace_switch);
     assert_eq!(config.minimum_height, 91);
     assert_eq!(config.resize_debounce_ms, 777);
     assert_eq!(
@@ -36,6 +40,62 @@ fn cli_defaults_are_optional_overrides_and_weights_normalize() {
             / (config.active_height_proportion + config.other_height_proportion),
         0.6
     );
+}
+
+#[test]
+fn longcat_and_diff_bool_guard_flags_compose_and_preserve_positional_trace() {
+    let base = LongcatConfig::default();
+    assert!(base.ignore_floating);
+    assert!(!base.ignore_workspace_switch);
+
+    let unchanged = command(&[]).compose(base.clone()).unwrap();
+    assert!(unchanged.ignore_floating);
+    assert!(!unchanged.ignore_workspace_switch);
+
+    let disabled_float = command(&["--no-ignore-floating"])
+        .compose(base.clone())
+        .unwrap();
+    assert!(!disabled_float.ignore_floating);
+
+    let explicit_false = command(&["--ignore-floating=false"])
+        .compose(base.clone())
+        .unwrap();
+    assert!(!explicit_false.ignore_floating);
+
+    let override_order = command(&["--no-ignore-floating", "--ignore-floating"])
+        .compose(LongcatConfig {
+            ignore_floating: false,
+            ..base.clone()
+        })
+        .unwrap();
+    assert!(override_order.ignore_floating);
+
+    let ws_enabled = command(&["--ignore-workspace-switch"])
+        .compose(base.clone())
+        .unwrap();
+    assert!(ws_enabled.ignore_workspace_switch);
+
+    let ws_disabled = command(&["--ignore-workspace-switch", "--no-ignore-workspace-switch"])
+        .compose(LongcatConfig {
+            ignore_workspace_switch: true,
+            ..base
+        })
+        .unwrap();
+    assert!(!ws_disabled.ignore_workspace_switch);
+
+    // Positional trace argument MUST NOT be swallowed as the value of --ignore-floating.
+    let diff = command(&[
+        "diff",
+        "--ignore-floating",
+        "--ignore-workspace-switch",
+        "trace.jsonl",
+    ]);
+    let Some(crate::commands::longcat::LongcatSubcommand::Diff(diff_args)) = diff.subcommand else {
+        panic!("expected diff subcommand");
+    };
+    assert_eq!(diff_args.trace, std::path::PathBuf::from("trace.jsonl"));
+    assert_eq!(diff_args.resolved_ignore_floating(), Some(true));
+    assert_eq!(diff_args.resolved_ignore_workspace_switch(), Some(true));
 }
 
 #[test]

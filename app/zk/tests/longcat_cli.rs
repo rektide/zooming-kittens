@@ -215,6 +215,127 @@ fn check_stock_dry_run(file: &str, env: Option<&str>, cli: Option<&str>, expecte
     assert_eq!(record["focus_sizing"], expected);
 }
 
+#[test]
+fn longcat_trigger_guards_respect_toml_env_and_cli_precedence() {
+    for (file, envs, cli, exp_float, exp_ws) in [
+        // Defaults: ignore_floating = true, ignore_workspace_switch = false.
+        ("", &[][..], &[][..], true, false),
+        // [zoom] settings do not bleed into [longcat].
+        (
+            "[zoom]\nignore_floating = false\nignore_workspace_switch = true\n",
+            &[
+                ("ZK_ZOOM__IGNORE_FLOATING", "false"),
+                ("ZK_ZOOM__IGNORE_WORKSPACE_SWITCH", "true"),
+            ][..],
+            &[][..],
+            true,
+            false,
+        ),
+        // TOML [longcat] overrides defaults.
+        (
+            "[longcat]\nignore_floating = false\nignore_workspace_switch = true\n",
+            &[][..],
+            &[][..],
+            false,
+            true,
+        ),
+        // Env overrides TOML.
+        (
+            "[longcat]\nignore_floating = false\nignore_workspace_switch = false\n",
+            &[
+                ("ZK_LONGCAT__IGNORE_FLOATING", "true"),
+                ("ZK_LONGCAT__IGNORE_WORKSPACE_SWITCH", "true"),
+            ][..],
+            &[][..],
+            true,
+            true,
+        ),
+        // CLI overrides env and TOML (`--no-ignore-floating`, `--ignore-workspace-switch`).
+        (
+            "[longcat]\nignore_floating = true\nignore_workspace_switch = false\n",
+            &[
+                ("ZK_LONGCAT__IGNORE_FLOATING", "true"),
+                ("ZK_LONGCAT__IGNORE_WORKSPACE_SWITCH", "false"),
+            ][..],
+            &["--no-ignore-floating", "--ignore-workspace-switch"][..],
+            false,
+            true,
+        ),
+        // Explicit `=true` / `=false` CLI overrides env.
+        (
+            "",
+            &[
+                ("ZK_LONGCAT__IGNORE_FLOATING", "false"),
+                ("ZK_LONGCAT__IGNORE_WORKSPACE_SWITCH", "true"),
+            ][..],
+            &["--ignore-floating=true", "--ignore-workspace-switch=false"][..],
+            true,
+            false,
+        ),
+    ] {
+        use std::{
+            io::{BufRead, BufReader, Read, Write},
+            os::unix::net::UnixListener,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let config_directory = directory.path().join("kitty-focus-tracker");
+        fs::create_dir(&config_directory).unwrap();
+        fs::write(config_directory.join("config.toml"), file).unwrap();
+        let path = directory.path().join("stock.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                .unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            stream.write_all(b"{\"event\":\"windows\",\"data\":[]}\n{\"event\":\"workspaces\",\"data\":[]}\n{\"event\":\"outputs\",\"data\":[]}\n").unwrap();
+            let mut rest = Vec::new();
+            let _ = stream.read_to_end(&mut rest);
+            assert!(rest.is_empty(), "dry-run sent a native request");
+        });
+        let mut command = Command::new(env!("CARGO_BIN_EXE_zk"));
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("ZK_") {
+                command.env_remove(key);
+            }
+        }
+        command.env("XDG_CONFIG_HOME", directory.path());
+        for &(key, value) in envs {
+            command.env(key, value);
+        }
+        command.args([
+            "longcat",
+            "--backend",
+            "umbriel",
+            "--dry-run",
+            "--limit",
+            "1",
+            "--socket",
+            path.to_str().unwrap(),
+        ]);
+        command.args(cli);
+        let output = command.output().unwrap();
+        peer.join().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let record = stdout
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .find(|row| row["type"] == "longcat-feedback" && row["ready"] == true)
+            .unwrap();
+        assert_eq!(record["ignore_floating"], exp_float, "{record}");
+        assert_eq!(record["ignore_workspace_switch"], exp_ws, "{record}");
+    }
+}
+
 #[cfg(feature = "umbriel")]
 #[test]
 fn umbriel_backend_supports_winstate_stock_and_direct_conditional_dry_run() {

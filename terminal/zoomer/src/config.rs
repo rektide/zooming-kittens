@@ -36,6 +36,8 @@ impl ZoomFocusSizing {
 #[serde(default)]
 pub struct ZoomConfig {
     pub focus_sizing: ZoomFocusSizing,
+    pub ignore_floating: bool,
+    pub ignore_workspace_switch: bool,
     pub absolute: Option<f64>,
     pub additive: Option<f64>,
     pub multiplicative: Option<f64>,
@@ -46,6 +48,8 @@ impl Default for ZoomConfig {
     fn default() -> Self {
         Self {
             focus_sizing: ZoomFocusSizing::default(),
+            ignore_floating: false,
+            ignore_workspace_switch: false,
             absolute: None,
             additive: None,
             multiplicative: None,
@@ -138,10 +142,10 @@ mod tests {
 
     #[test]
     fn focus_sizing_defaults_to_follow_focus_and_formats_kebab_case() {
-        assert_eq!(
-            ZoomConfig::default().focus_sizing,
-            ZoomFocusSizing::FollowFocus
-        );
+        let default = ZoomConfig::default();
+        assert_eq!(default.focus_sizing, ZoomFocusSizing::FollowFocus);
+        assert!(!default.ignore_floating);
+        assert!(!default.ignore_workspace_switch);
         assert_eq!(ZoomFocusSizing::FollowFocus.as_str(), "follow-focus");
         assert_eq!(ZoomFocusSizing::StickyColumns.as_str(), "sticky-columns");
     }

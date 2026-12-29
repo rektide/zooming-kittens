@@ -84,6 +84,7 @@ fn default_reap_interval() -> u64 {
 }
 
 pub use crate::trigger::FocusSizing;
+use crate::trigger::TriggerPolicy;
 
 #[cfg(feature = "kitty")]
 impl From<FocusSizing> for ZoomFocusSizing {
@@ -95,12 +96,29 @@ impl From<FocusSizing> for ZoomFocusSizing {
     }
 }
 
+#[cfg(feature = "kitty")]
+impl From<ZoomFocusSizing> for FocusSizing {
+    fn from(value: ZoomFocusSizing) -> Self {
+        match value {
+            ZoomFocusSizing::StickyColumns => Self::StickyColumns,
+            ZoomFocusSizing::FollowFocus => Self::FollowFocus,
+        }
+    }
+}
+
 /// Longcat configuration for managing window sizes in columns.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LongcatConfig {
     /// Focus-triggered sizing policy for stock Umbriel.
     pub focus_sizing: FocusSizing,
+
+    /// Pause automatic sizing while a floating or scratchpad window is focused (default: true).
+    #[serde(default = "default_true")]
+    pub ignore_floating: bool,
+
+    /// Hold sizing across workspace switches until focus moves within the destination workspace (default: false).
+    pub ignore_workspace_switch: bool,
 
     /// Height proportion for active window (default: 0.5)
     #[serde(default = "default_active_height_proportion")]
@@ -126,6 +144,8 @@ impl Default for LongcatConfig {
     fn default() -> Self {
         Self {
             focus_sizing: FocusSizing::default(),
+            ignore_floating: default_true(),
+            ignore_workspace_switch: false,
             active_height_proportion: default_active_height_proportion(),
             other_height_proportion: default_other_height_proportion(),
             minimum_height: default_minimum_height(),
@@ -133,6 +153,21 @@ impl Default for LongcatConfig {
             resize_debounce_ms: default_resize_debounce_ms(),
         }
     }
+}
+
+impl LongcatConfig {
+    #[cfg_attr(not(test), allow(dead_code))] // Stage 2B wires Longcat runtime onto TriggerReducer.
+    pub fn trigger_policy(&self) -> TriggerPolicy {
+        TriggerPolicy {
+            focus_sizing: self.focus_sizing,
+            ignore_floating: self.ignore_floating,
+            ignore_workspace_switch: self.ignore_workspace_switch,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_active_height_proportion() -> f64 {
@@ -156,6 +191,8 @@ fn default_resize_debounce_ms() -> u64 {
 #[cfg_attr(not(feature = "kitty"), allow(dead_code))]
 pub struct CliZoomArgs {
     pub focus_sizing: Option<FocusSizing>,
+    pub ignore_floating: Option<bool>,
+    pub ignore_workspace_switch: Option<bool>,
     pub absolute: Option<f64>,
     pub additive: Option<f64>,
     pub multiplicative: Option<f64>,
@@ -286,6 +323,12 @@ impl Config {
             if let Some(focus_sizing) = zoom.focus_sizing {
                 config.zoom.focus_sizing = focus_sizing.into();
             }
+            if let Some(ignore_floating) = zoom.ignore_floating {
+                config.zoom.ignore_floating = ignore_floating;
+            }
+            if let Some(ignore_workspace_switch) = zoom.ignore_workspace_switch {
+                config.zoom.ignore_workspace_switch = ignore_workspace_switch;
+            }
             if zoom.absolute.is_some() {
                 config.zoom.absolute = zoom.absolute;
                 config.zoom.additive = None;
@@ -330,6 +373,17 @@ impl Config {
             idle_timeout: Duration::from_secs(self.idle_timeout_secs),
             reap_interval: Duration::from_secs(self.reap_interval_secs),
             verbose: self.verbose || self.verbosity >= Verbosity::Debug,
+        }
+    }
+
+    /// Build the shared [`TriggerPolicy`] for Zoomer from `[zoom]` settings.
+    #[cfg(feature = "kitty")]
+    #[cfg_attr(not(test), allow(dead_code))] // Stage 2B wires Zoomer runtime onto TriggerReducer.
+    pub fn zoom_trigger_policy(&self) -> TriggerPolicy {
+        TriggerPolicy {
+            focus_sizing: self.zoom.focus_sizing.into(),
+            ignore_floating: self.zoom.ignore_floating,
+            ignore_workspace_switch: self.zoom.ignore_workspace_switch,
         }
     }
 }
@@ -417,22 +471,83 @@ mod tests {
     #[test]
     fn zoom_focus_sizing_cli_override_only_applies_when_explicit() {
         let mut config: Config = Figment::new()
-            .merge(Toml::string("[zoom]\nfocus_sizing = \"sticky-columns\"\n"))
+            .merge(Toml::string(
+                "[zoom]\nfocus_sizing = \"sticky-columns\"\nignore_floating = true\nignore_workspace_switch = true\n",
+            ))
             .extract()
             .unwrap();
         let omitted = CliZoomArgs::default();
         if let Some(focus_sizing) = omitted.focus_sizing {
             config.zoom.focus_sizing = focus_sizing.into();
         }
+        if let Some(ignore_floating) = omitted.ignore_floating {
+            config.zoom.ignore_floating = ignore_floating;
+        }
+        if let Some(ignore_workspace_switch) = omitted.ignore_workspace_switch {
+            config.zoom.ignore_workspace_switch = ignore_workspace_switch;
+        }
         assert_eq!(config.zoom.focus_sizing, ZoomFocusSizing::StickyColumns);
+        assert!(config.zoom.ignore_floating);
+        assert!(config.zoom.ignore_workspace_switch);
 
         let explicit = CliZoomArgs {
             focus_sizing: Some(FocusSizing::FollowFocus),
+            ignore_floating: Some(false),
+            ignore_workspace_switch: Some(false),
             ..CliZoomArgs::default()
         };
         if let Some(focus_sizing) = explicit.focus_sizing {
             config.zoom.focus_sizing = focus_sizing.into();
         }
+        if let Some(ignore_floating) = explicit.ignore_floating {
+            config.zoom.ignore_floating = ignore_floating;
+        }
+        if let Some(ignore_workspace_switch) = explicit.ignore_workspace_switch {
+            config.zoom.ignore_workspace_switch = ignore_workspace_switch;
+        }
         assert_eq!(config.zoom.focus_sizing, ZoomFocusSizing::FollowFocus);
+        assert!(!config.zoom.ignore_floating);
+        assert!(!config.zoom.ignore_workspace_switch);
+    }
+
+    #[test]
+    fn trigger_policy_defaults_and_independent_filter_overrides() {
+        let default = Config::default();
+        assert_eq!(
+            default.longcat.trigger_policy(),
+            TriggerPolicy::longcat_default()
+        );
+        assert_eq!(
+            default.zoom_trigger_policy(),
+            TriggerPolicy::zoomer_default()
+        );
+        assert!(default.longcat.ignore_floating);
+        assert!(!default.longcat.ignore_workspace_switch);
+        assert!(!default.zoom.ignore_floating);
+        assert!(!default.zoom.ignore_workspace_switch);
+
+        let loaded: Config = Figment::new()
+            .merge(Toml::string(
+                "[longcat]\nignore_floating = false\nignore_workspace_switch = true\n\
+                 [zoom]\nignore_floating = true\nignore_workspace_switch = true\n",
+            ))
+            .extract()
+            .unwrap();
+        assert_eq!(
+            loaded.longcat.trigger_policy(),
+            TriggerPolicy {
+                focus_sizing: FocusSizing::StickyColumns,
+                ignore_floating: false,
+                ignore_workspace_switch: true,
+            }
+        );
+        assert_eq!(
+            loaded.zoom_trigger_policy(),
+            TriggerPolicy {
+                focus_sizing: FocusSizing::FollowFocus,
+                ignore_floating: true,
+                ignore_workspace_switch: true,
+            }
+        );
     }
 }
