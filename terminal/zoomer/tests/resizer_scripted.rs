@@ -655,3 +655,263 @@ fn stop_between_commands_does_not_start_the_unsent_animation_tail() {
         ]
     );
 }
+
+#[test]
+fn failed_blur_then_focus_never_adds_to_users_font() {
+    let port = ScriptedPort::new(vec![Ok(ZoomingResult::ConnectionFailed), success()]);
+    run_with_handle(
+        &port,
+        ZoomConfig {
+            additive: Some(0.0),
+            additive_unselected: Some(-2.0),
+            step_size: 2.0,
+            ..ZoomConfig::default()
+        },
+        vec![
+            FocusEvent::Blur { window: target(7) },
+            FocusEvent::Focus { window: target(7) },
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        port.calls(),
+        vec![(
+            7,
+            FontAdjustment {
+                op: FontOp::Sub,
+                amount: 2.0
+            }
+        )]
+    );
+}
+
+#[test]
+fn partial_blur_then_focus_and_shutdown_restore_only_acknowledged_shrink() {
+    // Partial blur acknowledges -1 of -2; subsequent Focus restores only +1.
+    let port = ScriptedPort::new(vec![
+        success(),
+        Ok(ZoomingResult::ConnectionFailed),
+        success(),
+        success(),
+    ]);
+    run_with_handle(
+        &port,
+        ZoomConfig {
+            additive: Some(0.0),
+            additive_unselected: Some(-2.0),
+            step_size: 1.0,
+            ..ZoomConfig::default()
+        },
+        vec![
+            FocusEvent::Blur { window: target(7) },
+            FocusEvent::Focus { window: target(7) },
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        port.calls(),
+        vec![
+            (
+                7,
+                FontAdjustment {
+                    op: FontOp::Sub,
+                    amount: 1.0
+                }
+            ),
+            (
+                7,
+                FontAdjustment {
+                    op: FontOp::Sub,
+                    amount: 1.0
+                }
+            ),
+            (
+                7,
+                FontAdjustment {
+                    op: FontOp::Add,
+                    amount: 1.0
+                }
+            ),
+        ]
+    );
+
+    // Partial blur followed by SIGINT shutdown restores only acknowledged -1 (with +1).
+    let port = ScriptedPort::new(vec![
+        success(),
+        Ok(ZoomingResult::ConnectionFailed),
+        success(),
+    ]);
+    run_and_stop(
+        &port,
+        ZoomConfig {
+            additive_unselected: Some(-2.0),
+            step_size: 1.0,
+            ..ZoomConfig::default()
+        },
+        vec![FocusEvent::Blur { window: target(7) }],
+    )
+    .unwrap();
+    assert_eq!(
+        port.calls(),
+        vec![
+            (
+                7,
+                FontAdjustment {
+                    op: FontOp::Sub,
+                    amount: 1.0
+                }
+            ),
+            (
+                7,
+                FontAdjustment {
+                    op: FontOp::Sub,
+                    amount: 1.0
+                }
+            ),
+            (
+                7,
+                FontAdjustment {
+                    op: FontOp::Add,
+                    amount: 1.0
+                }
+            ),
+        ]
+    );
+}
+
+#[test]
+fn shutdown_restores_both_boosted_selected_and_shrunk_unselected_additive() {
+    let port = ScriptedPort::new((0..16).map(|_| success()).collect());
+    run_and_stop(
+        &port,
+        ZoomConfig {
+            additive: Some(2.0),
+            additive_unselected: Some(-2.0),
+            step_size: 2.0,
+            ..ZoomConfig::default()
+        },
+        vec![
+            FocusEvent::Blur { window: target(1) },
+            FocusEvent::Focus { window: target(2) },
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        port.calls(),
+        vec![
+            (
+                1,
+                FontAdjustment {
+                    op: FontOp::Sub,
+                    amount: 2.0
+                }
+            ),
+            (
+                2,
+                FontAdjustment {
+                    op: FontOp::Add,
+                    amount: 2.0
+                }
+            ),
+            (
+                1,
+                FontAdjustment {
+                    op: FontOp::Add,
+                    amount: 2.0
+                }
+            ),
+            (
+                2,
+                FontAdjustment {
+                    op: FontOp::Sub,
+                    amount: 2.0
+                }
+            ),
+        ]
+    );
+}
+
+#[test]
+fn shutdown_restores_subunit_multiplicative_with_mul_inverse() {
+    let port = ScriptedPort::new(vec![success(), success()]);
+    run_and_stop(
+        &port,
+        ZoomConfig {
+            multiplicative_unselected: Some(0.8),
+            ..ZoomConfig::default()
+        },
+        vec![FocusEvent::Blur { window: target(7) }],
+    )
+    .unwrap();
+    let calls = port.calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].0, 7);
+    assert_eq!(calls[0].1.op, FontOp::Div);
+    assert!((calls[0].1.amount - 1.25).abs() < 1e-12);
+    assert_eq!(calls[1].0, 7);
+    assert_eq!(calls[1].1.op, FontOp::Mul);
+    assert!((calls[1].1.amount - 1.25).abs() < 1e-12);
+}
+
+#[test]
+fn stop_mid_unselected_sweep_restores_only_acknowledged_siblings() {
+    struct StopAfterFirst {
+        calls: Mutex<Vec<(i32, FontAdjustment)>>,
+        stop: Mutex<Option<futures::channel::oneshot::Sender<()>>>,
+    }
+    impl FontPort for &StopAfterFirst {
+        async fn adjust_font(
+            &self,
+            pid: i32,
+            adjustment: FontAdjustment,
+        ) -> Result<ZoomingResult, Box<dyn std::error::Error + Send + Sync>> {
+            self.calls.lock().unwrap().push((pid, adjustment));
+            if let Some(stop) = self.stop.lock().unwrap().take() {
+                stop.send(()).unwrap();
+            }
+            success()
+        }
+    }
+
+    let (stop, stopped) = futures::channel::oneshot::channel();
+    let port = StopAfterFirst {
+        calls: Mutex::new(Vec::new()),
+        stop: Mutex::new(Some(stop)),
+    };
+    let mut resizer = ZoomResizer::with_zoom_config(
+        &port,
+        ZoomConfig {
+            additive_unselected: Some(-2.0),
+            step_size: 2.0,
+            ..ZoomConfig::default()
+        },
+    );
+    let sweep = iter(vec![
+        FocusEvent::Blur { window: target(1) },
+        FocusEvent::Blur { window: target(2) },
+        FocusEvent::Blur { window: target(3) },
+    ]);
+    block_on(resizer.process_events_until(sweep, async {
+        stopped.await.unwrap();
+    }))
+    .unwrap();
+    assert_eq!(
+        *port.calls.lock().unwrap(),
+        vec![
+            (
+                1,
+                FontAdjustment {
+                    op: FontOp::Sub,
+                    amount: 2.0
+                }
+            ),
+            (
+                1,
+                FontAdjustment {
+                    op: FontOp::Add,
+                    amount: 2.0
+                }
+            ),
+        ]
+    );
+}

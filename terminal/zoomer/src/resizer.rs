@@ -146,11 +146,11 @@ impl<E: FontPort> ZoomResizer<E> {
                             window_state.factor = factor;
                         }
                         let verb = match event_kind {
-                            PlanEvent::Focus => "gained",
-                            PlanEvent::Blur => "lost",
+                            PlanEvent::Focus => "selected",
+                            PlanEvent::Blur => "unselected",
                         };
                         eprintln!(
-                            "Kitty window {} (PID {}) {} focus, font {} -> {} in {} command(s)",
+                            "Kitty window {} (PID {}) {}, font {} -> {} in {} command(s)",
                             window.id, pid, verb, from, target, applied
                         );
                     } else if applied > 0 {
@@ -303,6 +303,10 @@ impl Default for OwnedEffect {
     }
 }
 
+/// Tolerance for net owned effects so stepped floating-point round-trips do
+/// not emit phantom restoration commands on shutdown.
+const EFFECT_EPSILON: f64 = 1e-9;
+
 impl OwnedEffect {
     fn record(&mut self, adjustment: FontAdjustment) {
         match adjustment.op {
@@ -315,7 +319,7 @@ impl OwnedEffect {
 
     fn inverse(&self) -> Vec<FontAdjustment> {
         let mut commands = Vec::with_capacity(2);
-        if self.additive.abs() > f64::EPSILON {
+        if self.additive.abs() > EFFECT_EPSILON {
             commands.push(FontAdjustment {
                 op: if self.additive > 0.0 {
                     FontOp::Sub
@@ -325,11 +329,18 @@ impl OwnedEffect {
                 amount: self.additive.abs(),
             });
         }
-        if (self.factor - 1.0).abs() > f64::EPSILON {
-            commands.push(FontAdjustment {
-                op: FontOp::Div,
-                amount: self.factor,
-            });
+        if (self.factor - 1.0).abs() > EFFECT_EPSILON {
+            if self.factor > 1.0 {
+                commands.push(FontAdjustment {
+                    op: FontOp::Div,
+                    amount: self.factor,
+                });
+            } else if self.factor > 0.0 {
+                commands.push(FontAdjustment {
+                    op: FontOp::Mul,
+                    amount: 1.0 / self.factor,
+                });
+            }
         }
         commands
     }

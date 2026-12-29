@@ -18,7 +18,9 @@ pub struct FocusTarget {
     pub pid: Option<i32>,
 }
 
-/// Blur must carry the target that lost focus, not the newly focused target.
+/// Focus moves a window to its selected zoom target; Blur moves a window to its
+/// unselected zoom target (and must carry the target being unselected, not the
+/// newly focused window).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FocusEvent {
     Focus { window: FocusTarget },

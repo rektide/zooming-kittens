@@ -34,7 +34,10 @@ use crate::config::{ZoomConfig, ZoomType};
 pub const MAX_PLAN_STEPS: u32 = 128;
 
 /// Epsilon for factor comparisons, inherited from the original policy.
-const FACTOR_EPSILON: f64 = 0.001;
+pub(crate) const FACTOR_EPSILON: f64 = 0.001;
+
+/// Epsilon for linear (additive/absolute) delta comparisons.
+pub(crate) const LINEAR_EPSILON: f64 = 1e-12;
 
 /// One remote font adjustment, sent as a single `set-font-size` command.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -96,7 +99,8 @@ impl WindowState {
     }
 }
 
-/// Which event is being planned.
+/// Which target state is being planned: `Focus` applies the selected target
+/// and `Blur` applies the unselected target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlanEvent {
     Focus,
@@ -137,11 +141,12 @@ pub fn plan_transition(
     };
 
     if !valid_config(config) {
-        return ZoomPlan::Invalid(format!(
-            "zoom configuration is invalid (nonfinite or non-positive values); \
-             step_size={}",
-            config.step_size
-        ));
+        return ZoomPlan::Invalid(config.validate().err().unwrap_or_else(|| {
+            format!(
+                "zoom configuration is invalid; step_size={}",
+                config.step_size
+            )
+        }));
     }
 
     let baseline = baseline.unwrap_or(12.0);
@@ -192,8 +197,14 @@ pub fn applied_effect(
                 font -= adjustment.amount;
                 linear_offset -= adjustment.amount;
             }
-            FontOp::Mul => factor *= adjustment.amount,
-            FontOp::Div => factor /= adjustment.amount,
+            FontOp::Mul => {
+                font *= adjustment.amount;
+                factor *= adjustment.amount;
+            }
+            FontOp::Div => {
+                font /= adjustment.amount;
+                factor /= adjustment.amount;
+            }
         }
     }
     if !font.is_finite() || !factor.is_finite() || !linear_offset.is_finite() {
@@ -207,15 +218,7 @@ pub fn applied_effect(
 }
 
 fn valid_config(config: &ZoomConfig) -> bool {
-    config.step_size.is_finite()
-        && config.step_size > 0.0
-        && config.absolute.map(finite_positive).unwrap_or(true)
-        && config.additive.map(|v| v.is_finite()).unwrap_or(true)
-        && config.multiplicative.map(finite_positive).unwrap_or(true)
-}
-
-fn finite_positive(v: f64) -> bool {
-    v.is_finite() && v > 0.0
+    config.validate().is_ok()
 }
 
 /// The effective current font size: the tracked value when finite, otherwise
@@ -233,13 +236,13 @@ fn plan_absolute(
     state: &WindowState,
     baseline: f64,
 ) -> ZoomPlan {
-    let Some(target) = config.absolute else {
-        return ZoomPlan::Noop;
-    };
+    let selected = config.absolute.unwrap_or(baseline);
+    let unselected = config.absolute_unselected.unwrap_or(baseline);
     let target = match event {
-        // Focus moves to the configured size; blur restores the baseline.
-        PlanEvent::Focus => target,
-        PlanEvent::Blur => baseline,
+        // Selected moves to the configured selected size (or baseline);
+        // unselected moves to the configured unselected size (or baseline).
+        PlanEvent::Focus => selected,
+        PlanEvent::Blur => unselected,
     };
 
     additive_transition(
@@ -256,19 +259,19 @@ fn plan_additive(
     state: &WindowState,
     baseline: f64,
 ) -> ZoomPlan {
-    let Some(amount) = config.additive else {
-        return ZoomPlan::Noop;
-    };
+    let selected = config.additive.unwrap_or(0.0);
+    let unselected = config.additive_unselected.unwrap_or(0.0);
     let current = effective_font(state, baseline);
     if !state.linear_offset.is_finite() {
         return ZoomPlan::Invalid("tracked linear zoom offset is unusable".into());
     }
     let desired_offset = match event {
-        PlanEvent::Focus => amount,
-        PlanEvent::Blur => 0.0,
+        PlanEvent::Focus => selected,
+        PlanEvent::Blur => unselected,
     };
-    // Focus completes the requested offset; blur removes only what was
-    // acknowledged. Failed/partial focus must never borrow from user settings.
+    // Focus completes the selected offset; blur moves to the unselected offset
+    // relative to what was actually acknowledged. Failed/partial transitions
+    // must never borrow from user settings.
     let delta = desired_offset - state.linear_offset;
     additive_transition(current, current + delta, config.step_size, None)
 }
@@ -279,12 +282,11 @@ fn plan_multiplicative(
     state: &WindowState,
     baseline: f64,
 ) -> ZoomPlan {
-    let Some(configured) = config.multiplicative else {
-        return ZoomPlan::Noop;
-    };
+    let selected = config.multiplicative.unwrap_or(1.0);
+    let unselected = config.multiplicative_unselected.unwrap_or(1.0);
     let target_factor = match event {
-        PlanEvent::Focus => configured,
-        PlanEvent::Blur => 1.0,
+        PlanEvent::Focus => selected,
+        PlanEvent::Blur => unselected,
     };
     let current_factor = state.factor;
     if !current_factor.is_finite() || current_factor <= 0.0 {
@@ -316,7 +318,7 @@ fn additive_transition(
         return ZoomPlan::Invalid(format!("target font size {target} is nonfinite"));
     }
     let delta = target - current;
-    if delta.abs() <= f64::EPSILON {
+    if delta.abs() <= LINEAR_EPSILON {
         return ZoomPlan::Noop;
     }
 
@@ -362,7 +364,7 @@ fn linear_commands(total: f64, step: f64, op: FontOp) -> Vec<FontAdjustment> {
         let full = (total / step).floor();
         let mut commands = vec![FontAdjustment { op, amount: step }; full as usize];
         let remainder = total - full * step;
-        if remainder > 0.0 {
+        if remainder > LINEAR_EPSILON {
             commands.push(FontAdjustment {
                 op,
                 amount: remainder,
@@ -409,15 +411,17 @@ fn factor_commands(from: f64, to: f64, step: f64) -> Vec<FontAdjustment> {
             amount: step,
         });
         current = next;
-        if (current - to).abs() <= f64::EPSILON {
+        if (current - to).abs() <= 1e-12 * to.max(1.0) {
             return commands;
         }
     }
     let remainder = if growing { to / current } else { current / to };
-    commands.push(FontAdjustment {
-        op: step_op,
-        amount: remainder,
-    });
+    if (remainder - 1.0).abs() > 1e-12 {
+        commands.push(FontAdjustment {
+            op: step_op,
+            amount: remainder,
+        });
+    }
     commands
 }
 
@@ -799,6 +803,273 @@ mod tests {
             linear_offset: 0.0,
         };
         assert!(applied_effect(&commands, &untracked, 2).is_none());
+    }
+
+    #[test]
+    fn applied_effect_updates_font_for_multiplicative_commands() {
+        let mul_commands = vec![adjust(FontOp::Mul, 1.25), adjust(FontOp::Mul, 1.2)];
+        let partial = applied_effect(&mul_commands, &state(12.0), 1).unwrap();
+        assert!((partial.font - 15.0).abs() < 1e-12);
+        assert!((partial.factor - 1.25).abs() < 1e-12);
+
+        let div_commands = vec![adjust(FontOp::Div, 1.25)];
+        let shrunk = applied_effect(&div_commands, &state(12.0), 1).unwrap();
+        assert!((shrunk.font - 9.6).abs() < 1e-12);
+        assert!((shrunk.factor - 0.8).abs() < 1e-12);
+    }
+
+    #[test]
+    fn additive_selected_zero_and_negative_unselected_transitions() {
+        let config = ZoomConfig {
+            additive: Some(0.0),
+            additive_unselected: Some(-2.0),
+            ..ZoomConfig::default()
+        };
+        // Untouched Focus is a Noop.
+        assert_eq!(
+            plan_transition(&config, PlanEvent::Focus, &state(12.0), Some(12.0)),
+            ZoomPlan::Noop
+        );
+        // Untouched Blur shrinks by -2.
+        let (commands, target) = transition(plan_transition(
+            &config,
+            PlanEvent::Blur,
+            &state(12.0),
+            Some(12.0),
+        ));
+        assert_eq!(commands, vec![adjust(FontOp::Sub, 1.0); 2]);
+        assert_eq!(target, 10.0);
+        // Already shrunk Blur is a Noop.
+        let shrunk = WindowState {
+            font: Some(10.0),
+            factor: 1.0,
+            linear_offset: -2.0,
+        };
+        assert_eq!(
+            plan_transition(&config, PlanEvent::Blur, &shrunk, Some(12.0)),
+            ZoomPlan::Noop
+        );
+        // Shrunk -> Focus restores +2 back to 0 offset.
+        let (commands, target) = transition(plan_transition(
+            &config,
+            PlanEvent::Focus,
+            &shrunk,
+            Some(12.0),
+        ));
+        assert_eq!(commands, vec![adjust(FontOp::Add, 1.0); 2]);
+        assert_eq!(target, 12.0);
+    }
+
+    #[test]
+    fn additive_combined_boost_and_shrink_and_partial_blur_recovery() {
+        let config = ZoomConfig {
+            additive: Some(2.0),
+            additive_unselected: Some(-2.0),
+            ..ZoomConfig::default()
+        };
+        // Untouched -> Focus (+2)
+        let (commands, target) = transition(plan_transition(
+            &config,
+            PlanEvent::Focus,
+            &state(12.0),
+            Some(12.0),
+        ));
+        assert!((command_sum(&commands) - 2.0).abs() < 1e-12);
+        assert_eq!(target, 14.0);
+        // Boosted (+2) -> Blur (-4 to reach -2)
+        let boosted = WindowState {
+            font: Some(14.0),
+            factor: 1.0,
+            linear_offset: 2.0,
+        };
+        let (commands, target) = transition(plan_transition(
+            &config,
+            PlanEvent::Blur,
+            &boosted,
+            Some(12.0),
+        ));
+        assert!((command_sum(&commands) + 4.0).abs() < 1e-12);
+        assert_eq!(target, 10.0);
+        // Shrunk (-2) -> Focus (+4 to reach +2)
+        let shrunk = WindowState {
+            font: Some(10.0),
+            factor: 1.0,
+            linear_offset: -2.0,
+        };
+        let (commands, target) = transition(plan_transition(
+            &config,
+            PlanEvent::Focus,
+            &shrunk,
+            Some(12.0),
+        ));
+        assert!((command_sum(&commands) - 4.0).abs() < 1e-12);
+        assert_eq!(target, 14.0);
+
+        // Partial blur (-1 applied of -2 target) -> retry Blur completes -1; Focus restores +1.
+        let shrink_only = ZoomConfig {
+            additive_unselected: Some(-2.0),
+            ..ZoomConfig::default()
+        };
+        let partial_blur = WindowState {
+            font: Some(11.0),
+            factor: 1.0,
+            linear_offset: -1.0,
+        };
+        let (commands, target) = transition(plan_transition(
+            &shrink_only,
+            PlanEvent::Blur,
+            &partial_blur,
+            Some(12.0),
+        ));
+        assert_eq!(commands, vec![adjust(FontOp::Sub, 1.0)]);
+        assert_eq!(target, 10.0);
+        let (commands, target) = transition(plan_transition(
+            &shrink_only,
+            PlanEvent::Focus,
+            &partial_blur,
+            Some(12.0),
+        ));
+        assert_eq!(commands, vec![adjust(FontOp::Add, 1.0)]);
+        assert_eq!(target, 12.0);
+    }
+
+    #[test]
+    fn multiplicative_selected_and_unselected_including_stepped_shrink_and_grow() {
+        // (1.0, 0.8) with default step 1.0
+        let shrink_only = ZoomConfig {
+            multiplicative_unselected: Some(0.8),
+            ..ZoomConfig::default()
+        };
+        assert_eq!(
+            plan_transition(&shrink_only, PlanEvent::Focus, &state(12.0), Some(12.0)),
+            ZoomPlan::Noop
+        );
+        let (commands, target) = transition(plan_transition(
+            &shrink_only,
+            PlanEvent::Blur,
+            &state(12.0),
+            Some(12.0),
+        ));
+        assert_eq!(commands, vec![adjust(FontOp::Div, 1.25)]);
+        assert!((target - 9.6).abs() < 1e-12);
+        let shrunk = WindowState {
+            font: Some(9.6),
+            factor: 0.8,
+            linear_offset: 0.0,
+        };
+        let (commands, target) = transition(plan_transition(
+            &shrink_only,
+            PlanEvent::Focus,
+            &shrunk,
+            Some(12.0),
+        ));
+        assert_eq!(commands, vec![adjust(FontOp::Mul, 1.25)]);
+        assert!((target - 12.0).abs() < 1e-12);
+
+        // (1.2, 0.8) with stepped transitions
+        let combined = ZoomConfig {
+            multiplicative: Some(1.2),
+            multiplicative_unselected: Some(0.8),
+            step_size: 1.1,
+            ..ZoomConfig::default()
+        };
+        let boosted = WindowState {
+            font: Some(14.4),
+            factor: 1.2,
+            linear_offset: 0.0,
+        };
+        let (shrink_cmds, target) = transition(plan_transition(
+            &combined,
+            PlanEvent::Blur,
+            &boosted,
+            Some(12.0),
+        ));
+        assert!(shrink_cmds.len() >= 4);
+        assert!(shrink_cmds.iter().all(|c| c.op == FontOp::Div));
+        assert!((1.2 * command_factor(&shrink_cmds) - 0.8).abs() < 1e-12);
+        assert!((target - 9.6).abs() < 1e-12);
+
+        let (grow_cmds, target) = transition(plan_transition(
+            &combined,
+            PlanEvent::Focus,
+            &shrunk,
+            Some(12.0),
+        ));
+        assert!(grow_cmds.len() >= 4);
+        assert!(grow_cmds.iter().all(|c| c.op == FontOp::Mul));
+        assert!((0.8 * command_factor(&grow_cmds) - 1.2).abs() < 1e-12);
+        assert!((target - 14.4).abs() < 1e-12);
+    }
+
+    #[test]
+    fn absolute_unselected_only_and_dual_targets() {
+        let unselected_only = ZoomConfig {
+            absolute_unselected: Some(10.0),
+            ..ZoomConfig::default()
+        };
+        assert_eq!(
+            plan_transition(&unselected_only, PlanEvent::Focus, &state(12.0), Some(12.0)),
+            ZoomPlan::Noop
+        );
+        let (commands, target) = transition(plan_transition(
+            &unselected_only,
+            PlanEvent::Blur,
+            &state(12.0),
+            Some(12.0),
+        ));
+        assert!((command_sum(&commands) + 2.0).abs() < 1e-12);
+        assert_eq!(target, 10.0);
+        let (commands, target) = transition(plan_transition(
+            &unselected_only,
+            PlanEvent::Focus,
+            &state(10.0),
+            Some(12.0),
+        ));
+        assert!((command_sum(&commands) - 2.0).abs() < 1e-12);
+        assert_eq!(target, 12.0);
+
+        let dual = ZoomConfig {
+            absolute: Some(14.0),
+            absolute_unselected: Some(10.0),
+            ..ZoomConfig::default()
+        };
+        let (commands, target) = transition(plan_transition(
+            &dual,
+            PlanEvent::Focus,
+            &state(10.0),
+            Some(12.0),
+        ));
+        assert!((command_sum(&commands) - 4.0).abs() < 1e-12);
+        assert_eq!(target, 14.0);
+        let (commands, target) = transition(plan_transition(
+            &dual,
+            PlanEvent::Blur,
+            &state(14.0),
+            Some(12.0),
+        ));
+        assert!((command_sum(&commands) + 4.0).abs() < 1e-12);
+        assert_eq!(target, 10.0);
+    }
+
+    #[test]
+    fn multi_mode_and_invalid_unselected_configs_plan_invalid() {
+        let mixed = ZoomConfig {
+            additive: Some(2.0),
+            multiplicative_unselected: Some(0.8),
+            ..ZoomConfig::default()
+        };
+        assert!(matches!(
+            plan_transition(&mixed, PlanEvent::Focus, &state(12.0), Some(12.0)),
+            ZoomPlan::Invalid(_)
+        ));
+        let bad_unselected = ZoomConfig {
+            multiplicative_unselected: Some(-0.5),
+            ..ZoomConfig::default()
+        };
+        assert!(matches!(
+            plan_transition(&bad_unselected, PlanEvent::Blur, &state(12.0), Some(12.0)),
+            ZoomPlan::Invalid(_)
+        ));
     }
 
     fn adjust(op: FontOp, amount: f64) -> FontAdjustment {
