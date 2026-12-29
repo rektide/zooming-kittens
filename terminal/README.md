@@ -8,7 +8,7 @@ generated: { at: 2026-10-15, by: 'model:zai-coding-plan/glm-5.3#high' }
 updated: { at: 2026-12-29, by: 'model:google/gemini-neon#xhigh' }
 sources:
   - resource: agy://4cea8993-4c88-491b-b95e-1d290521f605
-    title: Add sticky-columns and shared composable trigger filters (ignore_floating, ignore_workspace_switch) for Zoomer across niri and Umbriel
+    title: Add sticky-columns, shared composable trigger filters (ignore_floating, ignore_workspace_switch), and independent selected/unselected font zoom controls for Zoomer across niri and Umbriel
   - resource: opencode://ses_e310ffa7fffeeG5JUHl4w0WCiE
     title: Implement Umbriel focus zoom, correct failed-focus blur, replace external-helper auth with target-bound key discovery and verify feature isolation
   - resource: file:///home/rektide/archive/kovidgoyal/kitty/kitty/child.py
@@ -163,8 +163,38 @@ CLI flags (`--zoom-focus-sizing` / `--focus-sizing`, `--zoom-ignore-floating` /
     mixed-app rows or after re-entering on another row) and focuses the new row
     when it matches `app_id`, while leaving zoomed terminals in other columns
     and workspaces untouched.
+  - When a non-neutral unselected target is configured (`additive_unselected`,
+    `multiplicative_unselected`, or `absolute_unselected`), every unselected
+    matching sibling in that active column — including rows never previously
+    focused — is blurred on qualifying row navigation while other columns and
+    single-window columns remain untouched. If sibling windows later close and
+    leave a previously shrunk terminal alone in a single-window column,
+    `sticky-columns` holds rather than re-zooming that single-window column
+    automatically until another window joins it or SIGINT restores acknowledged
+    offsets.
+- **Unselected sibling sweeps across trigger domains:** when
+  `ZoomConfig::has_non_neutral_unselected()` is `false` (unselected omitted,
+  additive `0.0`, or multiplicative within `0.001` of `1.0`), `FocusProjection`
+  preserves legacy focused-only event emission with zero extra sweeps. When
+  `true`, sweeps follow the active `TriggerDomain`:
+  - `Column`: blurs every unselected in-scope member of the active column on
+    each qualifying row move (so failed or partial blurs retry while already
+    settled siblings are O(1) no-ops in `ZoomResizer`).
+  - `Workspace` (`follow-focus` + `ignore_workspace_switch`): blurs outgoing
+    zoomed windows and sweeps unnotified in-scope windows on the active
+    workspace only, leaving other workspaces untouched.
+  - `Global` (`follow-focus`): sweeps unnotified in-scope windows once on
+    startup or appearance, and on subsequent focus transitions blurs only
+    outgoing and newly arrived windows without re-sweeping already-notified
+    background windows.
+  - In all domains, `ignore_floating` restricts sweeps to `Placement::Tiled`
+    windows (never shrinking background floating or scratchpad terminals),
+    blurs are emitted before focus in the same indivisible transition slot, and
+    shared-PID siblings never blur the currently selected PID or emit duplicate
+    blurs for the same PID within one transition.
 - Orderly SIGINT shutdown still restores every acknowledged font offset across
-  all columns and workspaces so restarting Zoomer cannot compound previous
+  all columns and workspaces (both boosted selected terminals and shrunk
+  unselected terminals) so restarting Zoomer cannot compound previous
   adjustments.
 
 Acquisition binds the first current windows census (and current workspaces
@@ -183,10 +213,15 @@ Overflow stops the zoomer rather than coalescing or blocking behind kitty I/O.
 Send **SIGINT** (Ctrl-C), not SIGTERM/SIGKILL, to request restoration. The zoomer
 stops admitting focus work, lets the one started command settle, discards its
 unsent animation tail and queued focuses, then reverses the net adjustments this
-run actually received acknowledgments for. Already-balanced blur effects need
-no extra command. Restoration uses relative inverses, not a saved absolute size;
-additive zoom therefore does not reset manual font-size changes. Restoration
-has a 15-second deadline, followed by bounded source shutdown (3 seconds).
+run actually received acknowledgments for (`OwnedEffect::inverse`). Already-balanced
+effects within `1e-9` need no extra command (preventing phantom restores from
+stepped floating-point round-trips). Restoration uses relative inverses, not a
+saved absolute size: boosted linear offsets reverse with `-`, shrunk linear
+offsets reverse with `+`, multiplicative factors `> 1.0` reverse with `/factor`,
+and subunit multiplicative factors `0.0 < factor < 1.0` reverse with
+`*(1.0 / factor)`. Additive zoom therefore does not reset manual font-size
+changes. Restoration has a 15-second deadline, followed by bounded source
+shutdown (3 seconds).
 
 Source loss is still **not** evidence of blur and does not trigger speculative
 restoration. A lost reply, refused restore, deadline expiry or abrupt termination
@@ -216,23 +251,33 @@ that decides those commands; the resizer executes them and commits state.
   collapse. Every plan is finite by construction.
 - **Failed commands do not advance state falsely.** Commands are applied in
   order; the first result that is not `Success` stops the plan. The tracked
-  size and owned linear offset advance only by the acknowledged portion.
-  Additive focus completes the remaining offset; blur removes only the remaining
-  acknowledged offset. A failed first focus or unsolicited blur sends no inverse,
-  and partial/refused focus or blur cannot consume the user's own font size.
-  Lost replies remain uncertain, not proof that a command was never applied.
-- **Amounts are validated before commands.** `ZoomConfig::validate` rejects
-  nonfinite values, non-positive `step_size`, non-positive `absolute` targets
-  and non-positive `multiplicative` factors; the planner independently
-  returns `Invalid` (no commands) for unusable state, and `zk-kitty` rejects
-  nonfinite or non-positive amounts and unknown increment operators before
-  building a command. A nonfinite tracked size is treated as untracked and
-  replanned from the baseline rather than poisoning later transitions.
-- **Focus/blur intent is preserved.** Focus applies the configured zoom;
-  blur reverses it: absolute returns to the kitty.conf baseline, additive
-  removes its acknowledged offset, multiplicative returns to factor 1.0. An
-  untracked size starts from the configured baseline with the historical
-  `12.0` fallback.
+  size, factor, and owned linear offset advance only by the acknowledged
+  portion. Both selected (`Focus`) and unselected (`Blur`) transitions plan
+  from the acknowledged state: additive deltas are `desired_offset -
+  linear_offset`, so a failed or partial focus never subtracts from the user's
+  font on blur, and a failed or partial blur (when shrinking unselected
+  terminals) never adds to the user's font on a subsequent focus. Lost replies
+  remain uncertain, not proof that a command was never applied.
+- **Amounts are validated before commands.** `ZoomConfig::validate` enforces a
+  single active zoom mode across both selected and unselected fields and
+  rejects nonfinite values, non-positive `step_size`, non-positive `absolute` /
+  `absolute_unselected` targets, and non-positive `multiplicative` /
+  `multiplicative_unselected` factors (negative, zero, and positive finite
+  additive values and positive multiplicative factors `< 1.0`, `== 1.0`, or
+  `> 1.0` are all valid). The planner enforces full config validation before
+  emitting commands, returning `Invalid` for unusable state, and `zk-kitty`
+  rejects nonfinite or non-positive amounts and unknown increment operators
+  before building a command. A nonfinite tracked size is treated as untracked
+  and replanned from the baseline rather than poisoning later transitions.
+- **Independent selected and unselected targets.** `Focus` moves a window to
+  its selected target (`absolute`, `additive`, or `multiplicative`, defaulting
+  to `kitty.conf` baseline, `0.0`, or `1.0` when omitted); `Blur` moves a
+  window to its unselected target (`absolute_unselected`,
+  `additive_unselected`, or `multiplicative_unselected`, likewise defaulting to
+  baseline, `0.0`, or `1.0` when omitted). An untracked size starts from the
+  configured baseline with the historical `12.0` fallback. Note that kitty
+  internally clamps font sizes at its own minimum if extreme negative additive
+  offsets are configured.
 
 Verification on 2026-11-12: `cargo nextest run -p zooming-kittens -p zk-kitty
 -p zk-zoomer --all-features` passed 136 tests (58 terminal, 78 application).

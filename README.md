@@ -6,7 +6,7 @@ resource: README.md
 status: maintained
 sources:
   - resource: agy://4cea8993-4c88-491b-b95e-1d290521f605
-    title: Add sticky-columns for Zoomer and shared composable trigger filters (ignore_floating, ignore_workspace_switch) for Zoomer and stock Longcat
+    title: Add sticky-columns, shared composable trigger filters (ignore_floating, ignore_workspace_switch), and independent selected/unselected font zoom controls for Zoomer and stock Longcat
   - resource: opencode://ses_dc637a79fffenejM95D47UYx8a
     title: Implement default sticky-column sizing on stock Umbriel without restructuring Longcat
   - resource: "opencode://ses_de8d5392fffeAq1N9nBVfnWGtH"
@@ -80,15 +80,15 @@ for boundary behavior, verification, and the planned inline picker.
 
 ### Zoomer
 
-Automatically adjusts terminal font size when a window gains or loses focus. Three zoom strategies:
+Automatically adjusts terminal font size for selected and/or unselected windows. Three zoom strategies (only one mode may be active across both selected and unselected targets; omitting either side leaves that side at baseline):
 
-| Mode | Flag | Behavior |
-|------|------|----------|
-| **Additive** | `--zoom-additive 6` | +6pt on focus, -6pt on blur |
-| **Multiplicative** | `--zoom-multiplicative 1.5` | 1.5x on focus, /1.5 on blur |
-| **Absolute** | `--zoom-absolute 18` | Set to 18pt on focus, restore on blur |
+| Mode | Selected flag | Unselected flag | Behavior |
+|------|---------------|-----------------|----------|
+| **Additive** | `--zoom-additive 6` | `--zoom-additive-unselected -2` | Apply point offset for selected (default `0`) and unselected (default `0`) |
+| **Multiplicative** | `--zoom-multiplicative 1.5` | `--zoom-multiplicative-unselected 0.85` | Apply positive factor for selected (default `1.0`) and unselected (default `1.0`) |
+| **Absolute** | `--zoom-absolute 18` | `--zoom-absolute-unselected 10` | Set font size for selected and/or unselected (default `kitty.conf` baseline) |
 
-Use `--zoom-step-size` to break large adjustments into smaller increments for smoother transitions (or set it equal to the full delta to apply in one command without intermediate redraws).
+Use `--zoom-step-size` to break large adjustments into smaller increments for smoother transitions (or set it equal to the full delta to apply in one command without intermediate redraws). Negative values (such as `--zoom-additive-unselected -2`) can be passed directly without `=`. Setting a non-neutral unselected target sweeps unselected terminals in the active trigger domain (the active column in `sticky-columns`, the active workspace with `ignore_workspace_switch`, or all in-scope terminals in global `follow-focus`), while neutral unselected values (`0`, `1.0`, or omitted) preserve the legacy focused-only behavior with zero unselected sweeps.
 
 By default, Zoomer follows every focus change (`follow-focus`). Pass
 `--zoom-focus-sizing sticky-columns` (or `--focus-sizing sticky-columns` on
@@ -105,15 +105,16 @@ Two independent trigger guards compose with either Zoomer policy (both default
   aliases `--ignore-floating` / `--no-ignore-floating` on `zk zoomer`,
   `ZK_ZOOM__IGNORE_FLOATING`, `[zoom] ignore_floating`): holds current font
   sizes while a floating, scratchpad, or unknown-placement window has focus
-  (including same-ID tile-to-float transitions). Returning to the same zoomed
-  window emits zero commands.
+  (including same-ID tile-to-float transitions) and excludes floating background
+  terminals from unselected sweeps. Returning to the same zoomed window emits
+  zero commands.
 - **Ignore workspace switch** (`--zoom-ignore-workspace-switch` /
   `--zoom-no-ignore-workspace-switch`, aliases `--ignore-workspace-switch` /
   `--no-ignore-workspace-switch` on `zk zoomer`,
   `ZK_ZOOM__IGNORE_WORKSPACE_SWITCH`, `[zoom] ignore_workspace_switch`): holds
   across workspace switches (and empty-workspace round-trips) until focus moves
-  within the destination workspace, keeping each workspace's zoomed terminal
-  intact.
+  within the destination workspace, scoping unselected sweeps and retained zoom
+  state to each workspace independently.
 
 ```bash
 # Additive zoom: +6pt on focus, -6pt on blur
@@ -127,6 +128,9 @@ zk zoomer --zoom-multiplicative 1.5 --zoom-step-size 2
 
 # Umbriel: +3pt on row moves within a column, leaving other columns sticky
 zk zoomer --backend umbriel --zoom-focus-sizing sticky-columns --zoom-additive 3 --zoom-step-size 3
+
+# Keep the selected terminal at baseline and shrink unselected siblings by -2pt in sticky columns
+zk zoomer --backend umbriel --zoom-focus-sizing sticky-columns --zoom-additive 0 --zoom-additive-unselected -2 --zoom-step-size 2
 
 # Follow-focus with floating and workspace-switch guards enabled
 zk zoomer --backend umbriel --ignore-floating --ignore-workspace-switch --zoom-additive 3 --zoom-step-size 3

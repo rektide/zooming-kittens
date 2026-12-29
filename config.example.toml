@@ -68,32 +68,40 @@ ignore_floating = false
 # Independent of [longcat].ignore_workspace_switch.
 ignore_workspace_switch = false
 
-# Configure how font size changes when focus moves between windows
-# Only ONE zoom type may be configured (absolute, additive, or multiplicative)
+# Configure how font size changes for selected vs unselected windows.
+# Only ONE zoom type may be configured across both selected and unselected fields
+# (absolute, additive, or multiplicative). Omitting a side leaves it neutral
+# (kitty.conf baseline for absolute, 0.0 for additive, 1.0 for multiplicative).
 
 # --------------------------------------------------------------------
 # Option 1: Absolute Font Size
 # --------------------------------------------------------------------
-# Set to a specific font size when focused, reset to original when blurred
-# Example: Always set to 18.0 when kitty is focused
+# Set specific font sizes for selected and/or unselected windows (positive finite)
+# Example: 18.0 when selected, kitty.conf baseline when unselected
 # absolute = 18.0
+# Example: keep selected at baseline, shrink unselected to 10.0
+# absolute_unselected = 10.0
 
 # --------------------------------------------------------------------
 # Option 2: Additive Zoom
 # --------------------------------------------------------------------
-# Add/subtract points from current font size
-# Positive value: increases font size on focus, decreases on blur
-# Example: +6 on focus, -6 on blur
+# Add/subtract points relative to each terminal's baseline font size (any finite number)
+# Example: +6 on selected, 0 (baseline) on unselected
 additive = 6.0
+# Example: keep selected at 0 (normal baseline), shrink unselected siblings by -2pt
+# (or combine e.g. additive = 2.0 with additive_unselected = -2.0).
+# Note: kitty clamps font sizes internally at its own minimum if extreme negative
+# offsets are configured.
+# additive_unselected = -2.0
 
 # --------------------------------------------------------------------
 # Option 3: Multiplicative Zoom
 # --------------------------------------------------------------------
-# Multiply/divide current font size by a factor
-# Values > 1.0: increases font size on focus, decreases on blur
-# Values < 1.0: decreases font size on focus, increases on blur
-# Example: 1.5x on focus, /1.5 on blur
+# Multiply/divide font size by positive finite factors (> 0.0; < 1.0 shrinks, > 1.0 grows)
+# Example: 1.5x when selected, 1.0x (baseline) when unselected
 # multiplicative = 1.5
+# Example: keep selected at 1.0x, shrink unselected windows to 0.85x
+# multiplicative_unselected = 0.85
 
 # Adjustment size for smoothing (default: 1.0); a final remainder reaches the target.
 # For additive zoom with step_size=3.0 and additive=6.0:
@@ -163,6 +171,9 @@ resize_debounce_ms = 500
 #   export ZK_ZOOM__IGNORE_FLOATING="true"
 #   export ZK_ZOOM__IGNORE_WORKSPACE_SWITCH="true"
 #   export ZK_ZOOM__ADDITIVE="8.0"
+#   export ZK_ZOOM__ADDITIVE_UNSELECTED="-2.0"
+#   export ZK_ZOOM__MULTIPLICATIVE_UNSELECTED="0.85"
+#   export ZK_ZOOM__ABSOLUTE_UNSELECTED="10.0"
 #   export ZK_ZOOM__STEP_SIZE="2"
 #   export ZK_LONGCAT__FOCUS_SIZING="follow-focus"
 #   export ZK_LONGCAT__IGNORE_FLOATING="false"
@@ -197,7 +208,15 @@ resize_debounce_ms = 500
 # additive = 2.0
 # step_size = 1.0
 
-# Example 5: Debug mode for troubleshooting
+# Example 5: Shrink unselected siblings in sticky columns while keeping selected at baseline
+# (note: kitty clamps extreme negative offsets internally at its minimum font size)
+# [zoom]
+# focus_sizing = "sticky-columns"
+# additive = 0.0
+# additive_unselected = -2.0
+# step_size = 2.0
+
+# Example 6: Debug mode for troubleshooting
 # verbose = true
 # socket_timeout_secs = 10
 # max_retries = 5
