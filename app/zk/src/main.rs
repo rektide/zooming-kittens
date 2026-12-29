@@ -22,6 +22,7 @@ mod commands;
 mod config;
 #[cfg(feature = "umbriel")]
 mod placement;
+mod trigger;
 #[cfg(feature = "umbriel")]
 use placement::{OracleCommand, PlaceCommand};
 #[cfg(not(feature = "umbriel"))]

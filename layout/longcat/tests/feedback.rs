@@ -1447,3 +1447,347 @@ fn repeated_superseded_refusals_exhaust_submission_budget_into_limited() {
         AttemptEnd::Limited(LimitReason::SubmissionBudget)
     );
 }
+
+fn ws_group(workspace: &str, ids: &[&str], extents: &[f64], topology: &str) -> FeedbackGroup {
+    let mut g = group(ids, extents, topology);
+    g.key.workspace = workspace.into();
+    g
+}
+
+fn ws_focus(workspace: &str, id: &str) -> Focus {
+    Focus::Window(WindowKey {
+        source: source(),
+        workspace: workspace.into(),
+        id: id.into(),
+    })
+}
+
+fn set_group_geometry(
+    input: &mut FeedbackInput,
+    group_index: usize,
+    values: &[f64],
+    motion: Motion,
+) {
+    input.version += 1;
+    let group = &mut input.groups[group_index];
+    let mut start = group.members[0].start;
+    for (member, &value) in group.members.iter_mut().zip(values) {
+        member.start = start;
+        member.extent = value;
+        start += value + 10.0;
+    }
+    group.content_budget = values.iter().sum();
+    group.target_extents = Some(values.to_vec());
+    group.coherent = true;
+    group.motion = motion;
+}
+
+fn settle_group_with_sizing(
+    feedback: &mut Feedback,
+    input: &mut FeedbackInput,
+    group_index: usize,
+    goal: &FeedbackGoal,
+    sizing: SizingPermission,
+    now: &mut u64,
+) -> CommandKey {
+    let key = submit(feedback, input, goal, *now);
+    let values: Vec<_> = extents(goal).into_iter().map(f64::from).collect();
+    set_group_geometry(input, group_index, &values, Motion::Owned(key));
+    *now += 10;
+    wait(
+        feedback
+            .observe_with_sizing(input.clone(), sizing, *now)
+            .unwrap(),
+        FeedbackPhase::Driving,
+        WaitReason::PendingCommand,
+    );
+    feedback
+        .record_response(
+            key,
+            EdgeResponse {
+                observed_version: input.version,
+                kind: ResponseKind::Progress,
+            },
+        )
+        .unwrap();
+    feedback
+        .record_outcome(key, CommandOutcome::Handled)
+        .unwrap();
+    *now += 500;
+    wait(
+        feedback.reconsider(*now).unwrap(),
+        FeedbackPhase::Ready,
+        WaitReason::Completion,
+    );
+    let completed = feedback.take_completed().unwrap();
+    assert_eq!(completed.result.unwrap().end, AttemptEnd::Settled);
+    assert!(feedback.current().is_none());
+    key
+}
+
+#[test]
+fn within_workspace_neutralizes_col_a_and_emphasizes_col_b_while_leaving_other_workspace_untouched()
+{
+    let mut f = controller();
+    let mut input = FeedbackInput {
+        source: source(),
+        version: 1,
+        live_members: [
+            ("a1", "ws-1"),
+            ("a2", "ws-1"),
+            ("b1", "ws-1"),
+            ("b2", "ws-1"),
+            ("c1", "ws-2"),
+            ("c2", "ws-2"),
+        ]
+        .map(|(id, ws)| LiveMember {
+            id: id.into(),
+            workspace: ws.into(),
+            context: "normal".into(),
+        })
+        .to_vec(),
+        groups: vec![
+            ws_group("ws-1", &["a1", "a2"], &[450.0, 450.0], "col-a"),
+            ws_group("ws-1", &["b1", "b2"], &[450.0, 450.0], "col-b"),
+            ws_group("ws-2", &["c1", "c2"], &[450.0, 450.0], "col-c"),
+        ],
+        focus: ws_focus("ws-2", "c1"),
+    };
+
+    // First emphasize col-c on ws-2 so ws-2 has an active emphasis that must stay intact.
+    let ws2_perm = SizingPermission::WithinWorkspace {
+        workspace: "ws-2".into(),
+    };
+    wait(
+        f.observe_with_sizing(input.clone(), ws2_perm.clone(), 0)
+            .unwrap(),
+        FeedbackPhase::Acquiring,
+        WaitReason::Quiet,
+    );
+    let mut now = 500;
+    let c_goal = drive(f.reconsider(now).unwrap());
+    assert_eq!(c_goal.inputs.group.workspace, "ws-2");
+    assert_eq!(c_goal.inputs.active.as_deref(), Some("c1"));
+    assert_eq!(extents(&c_goal), [630, 270]);
+    settle_group_with_sizing(&mut f, &mut input, 2, &c_goal, ws2_perm, &mut now);
+    wait(
+        f.reconsider(now).unwrap(),
+        FeedbackPhase::Ready,
+        WaitReason::Stable,
+    );
+
+    // Now work on ws-1: emphasize col-a on ws-1; col-c on ws-2 MUST remain untouched.
+    let ws1_perm = SizingPermission::WithinWorkspace {
+        workspace: "ws-1".into(),
+    };
+    input.version += 1;
+    input.focus = ws_focus("ws-1", "a1");
+    input.groups[2].motion = Motion::Unclassified;
+    let a_goal = drive(
+        f.observe_with_sizing(input.clone(), ws1_perm.clone(), now)
+            .unwrap(),
+    );
+    assert_eq!(a_goal.inputs.group.workspace, "ws-1");
+    assert_eq!(a_goal.inputs.group.topology, "col-a");
+    assert_eq!(a_goal.inputs.active.as_deref(), Some("a1"));
+    assert_eq!(extents(&a_goal), [630, 270]);
+    settle_group_with_sizing(&mut f, &mut input, 0, &a_goal, ws1_perm.clone(), &mut now);
+    wait(
+        f.reconsider(now).unwrap(),
+        FeedbackPhase::Ready,
+        WaitReason::Stable,
+    );
+
+    // Lateral move a1 -> b1 within ws-1 under the SAME WithinWorkspace permission:
+    // Attempt #1 neutralizes col-a, Attempt #2 emphasizes col-b, and col-c on ws-2 is untouched.
+    input.version += 1;
+    input.focus = ws_focus("ws-1", "b1");
+    input.groups[0].motion = Motion::Unclassified;
+    let neutralize_a = drive(
+        f.observe_with_sizing(input.clone(), ws1_perm.clone(), now)
+            .unwrap(),
+    );
+    assert_eq!(neutralize_a.inputs.group.workspace, "ws-1");
+    assert_eq!(neutralize_a.inputs.group.topology, "col-a");
+    assert_eq!(neutralize_a.inputs.active, None);
+    assert_eq!(extents(&neutralize_a), [450, 450]);
+    settle_group_with_sizing(
+        &mut f,
+        &mut input,
+        0,
+        &neutralize_a,
+        ws1_perm.clone(),
+        &mut now,
+    );
+
+    // Without needing a new SizingPermission value, reconsider immediately drives col-b!
+    let emphasize_b = drive(f.reconsider(now).unwrap());
+    assert_eq!(emphasize_b.inputs.group.workspace, "ws-1");
+    assert_eq!(emphasize_b.inputs.group.topology, "col-b");
+    assert_eq!(emphasize_b.inputs.active.as_deref(), Some("b1"));
+    assert_eq!(extents(&emphasize_b), [630, 270]);
+    settle_group_with_sizing(&mut f, &mut input, 1, &emphasize_b, ws1_perm, &mut now);
+
+    // Nothing left to drive: col-c on ws-2 was never neutralized.
+    wait(
+        f.reconsider(now).unwrap(),
+        FeedbackPhase::Ready,
+        WaitReason::Stable,
+    );
+    assert_eq!(f.counters().settled, 4);
+    assert_eq!(
+        input.groups[2]
+            .members
+            .iter()
+            .map(|m| m.extent)
+            .collect::<Vec<_>>(),
+        vec![630.0, 270.0]
+    );
+}
+
+#[test]
+fn within_workspace_to_hold_retires_in_flight_attempt_and_preserves_drain_and_guidance() {
+    let mut f = controller();
+    let mut input = input();
+    input.groups[0].key.workspace = "ws-1".into();
+    for live in &mut input.live_members {
+        live.workspace = "ws-1".into();
+    }
+    input.focus = ws_focus("ws-1", "a");
+    let ws1_perm = SizingPermission::WithinWorkspace {
+        workspace: "ws-1".into(),
+    };
+    wait(
+        f.observe_with_sizing(input.clone(), ws1_perm, 0).unwrap(),
+        FeedbackPhase::Acquiring,
+        WaitReason::Quiet,
+    );
+    let mut now = 500;
+    let goal = drive(f.reconsider(now).unwrap());
+    let key = submit(&mut f, &input, &goal, now);
+
+    // Switch WithinWorkspace -> Hold while the command is still in flight.
+    input.version += 1;
+    now += 10;
+    wait(
+        f.observe_with_sizing(input.clone(), SizingPermission::Hold, now)
+            .unwrap(),
+        FeedbackPhase::Unavailable,
+        WaitReason::PendingCommand,
+    );
+    assert_eq!(
+        f.current().unwrap().stopping,
+        Some(AttemptEnd::Retired(
+            RetirementReason::SizingPermissionChanged
+        ))
+    );
+
+    // Command reply arrives; position response drain is still preserved during Hold.
+    f.record_outcome(key, CommandOutcome::Handled).unwrap();
+    wait(
+        f.reconsider(now).unwrap(),
+        FeedbackPhase::Unavailable,
+        WaitReason::PositionResponse,
+    );
+    geometry(&mut input, &[500.0, 240.0, 160.0], Motion::Owned(key));
+    now += 10;
+    f.observe_with_sizing(input.clone(), SizingPermission::Hold, now)
+        .unwrap();
+    f.record_response(
+        key,
+        EdgeResponse {
+            observed_version: input.version,
+            kind: ResponseKind::Progress,
+        },
+    )
+    .unwrap();
+    wait(
+        f.reconsider(now).unwrap(),
+        FeedbackPhase::Acquiring,
+        WaitReason::Completion,
+    );
+    let completed = f.take_completed().unwrap();
+    assert_eq!(
+        completed.result.unwrap().end,
+        AttemptEnd::Retired(RetirementReason::SizingPermissionChanged)
+    );
+    assert_eq!(completed.commands[0].outcome, Some(CommandOutcome::Handled));
+    assert_eq!(
+        completed.commands[0].response,
+        Some(EdgeResponse {
+            observed_version: input.version,
+            kind: ResponseKind::Progress,
+        })
+    );
+
+    // During Hold, new goals stay held, while manual user resize still teaches guidance!
+    wait(
+        f.reconsider(now).unwrap(),
+        FeedbackPhase::Ready,
+        WaitReason::NavigationHold,
+    );
+    now += 500;
+    wait(
+        f.reconsider(now).unwrap(),
+        FeedbackPhase::Ready,
+        WaitReason::NavigationHold,
+    );
+    let generation_before = f.preference_generation();
+    geometry(&mut input, &[540.0, 216.0, 144.0], Motion::Unclassified);
+    now += 10;
+    wait(
+        f.observe_with_sizing(input.clone(), SizingPermission::Hold, now)
+            .unwrap(),
+        FeedbackPhase::Ready,
+        WaitReason::NavigationHold,
+    );
+    assert!(f.awaiting_guidance(&input.groups[0].key));
+    now += 500;
+    wait(
+        f.reconsider(now).unwrap(),
+        FeedbackPhase::Ready,
+        WaitReason::NavigationHold,
+    );
+    assert!(!f.awaiting_guidance(&input.groups[0].key));
+    assert!(f.preference_generation() > generation_before);
+    assert_eq!(f.counters().guidance, 1);
+    assert_eq!(preference(&f, "a").active_share, Some(0.6));
+}
+
+#[test]
+fn request_restore_under_within_workspace_or_hold_returns_navigation_hold_with_zero_restores() {
+    for sizing in [
+        SizingPermission::WithinWorkspace {
+            workspace: "ws-1".into(),
+        },
+        SizingPermission::Hold,
+    ] {
+        let mut f = controller();
+        let mut input = input();
+        input.groups[0].key.workspace = "ws-1".into();
+        for live in &mut input.live_members {
+            live.workspace = "ws-1".into();
+        }
+        input.focus = ws_focus("ws-1", "a");
+        // Settle an initial emphasized state so a restore WOULD have work if permitted.
+        f.observe_with_sizing(input.clone(), SizingPermission::FollowFocus, 0)
+            .unwrap();
+        let mut now = 500;
+        let goal = drive(f.reconsider(now).unwrap());
+        settle(&mut f, &mut input, &goal, &mut now);
+
+        input.version += 1;
+        input.groups[0].motion = Motion::Unclassified;
+        f.observe_with_sizing(input.clone(), sizing, now).unwrap();
+
+        let attempts_before = f.counters().attempts;
+        wait(
+            f.request_restore(now).unwrap(),
+            FeedbackPhase::Ready,
+            WaitReason::NavigationHold,
+        );
+        assert!(f.restoration_requested());
+        assert_eq!(f.counters().attempts, attempts_before);
+        assert!(f.current().is_none());
+    }
+}

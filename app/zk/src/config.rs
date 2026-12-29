@@ -83,17 +83,7 @@ fn default_reap_interval() -> u64 {
     300 // 5 minutes
 }
 
-/// Focus-triggered sizing policy (`sticky-columns` or `follow-focus`).
-///
-/// Longcat defaults to `sticky-columns`; Zoomer keeps its own `ZoomFocusSizing`
-/// (defaulting to `follow-focus`) so both remain independently configurable.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
-#[serde(rename_all = "kebab-case")]
-pub enum FocusSizing {
-    #[default]
-    StickyColumns,
-    FollowFocus,
-}
+pub use crate::trigger::FocusSizing;
 
 #[cfg(feature = "kitty")]
 impl From<FocusSizing> for ZoomFocusSizing {

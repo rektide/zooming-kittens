@@ -310,6 +310,7 @@ pub enum WaitReason {
 pub enum SizingPermission {
     FollowFocus,
     Hold,
+    WithinWorkspace { workspace: String },
     RowTransition { group: GroupKey, version: u64 },
 }
 

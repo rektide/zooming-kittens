@@ -414,11 +414,15 @@ impl Feedback {
         }
         self.acquire_and_learn(now_ms);
         self.clear_changed_limitations();
-        if self.sizing != SizingPermission::FollowFocus
-            && (self.restore_requested
-                || self.sizing == SizingPermission::Hold
-                || self.transition_used)
-        {
+        let sizing_held = match &self.sizing {
+            SizingPermission::FollowFocus => false,
+            SizingPermission::Hold => true,
+            SizingPermission::WithinWorkspace { .. } => self.restore_requested,
+            SizingPermission::RowTransition { .. } => {
+                self.restore_requested || self.transition_used
+            }
+        };
+        if sizing_held {
             return Ok(self.wait(FeedbackPhase::Ready, WaitReason::NavigationHold));
         }
         let input = self.input.as_ref().expect("current input");
@@ -762,6 +766,9 @@ impl Feedback {
         match &self.sizing {
             SizingPermission::FollowFocus => true,
             SizingPermission::Hold => false,
+            SizingPermission::WithinWorkspace { workspace } => {
+                !self.restore_requested && group.workspace == *workspace
+            }
             SizingPermission::RowTransition { group: allowed, .. } => {
                 !self.restore_requested && active.is_some() && group == allowed
             }
