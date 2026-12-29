@@ -1811,3 +1811,340 @@ async fn focus_topology_and_possibly_sent_still_stop_superseded_window() {
     let (intents, receipts) = intent_and_receipt_keys(&rows);
     assert_eq!(receipts, intents);
 }
+
+#[tokio::test]
+async fn follow_focus_float_guard_holds_sizing_and_shutdown_while_draining_receipts_and_accepting_guidance()
+ {
+    let make_scene = || {
+        let mut c = capture(1, false, &[450., 450.]);
+        let a = c.groups.keys().next().unwrap().clone();
+        let mut float = c.windows[&c.groups[&a].members[0]].clone();
+        float.key.native = NativeId::Text("float".into());
+        float.placement = Placement::Floating;
+        float.active = false;
+        float.group = None;
+        c.windows.insert(float.key.clone(), float.clone());
+        (c, a, float.key)
+    };
+
+    // Part 1: FollowFocus + ignore_floating = true (LongcatConfig default).
+    let (c, a, float_key) = make_scene();
+    let guarded = LongcatConfig {
+        focus_sizing: crate::config::FocusSizing::FollowFocus,
+        resize_debounce_ms: 10,
+        ..LongcatConfig::default()
+    };
+    assert!(guarded.ignore_floating);
+    assert!(!guarded.ignore_workspace_switch);
+
+    let (result, rows, _, _) = scripted(
+        c,
+        guarded,
+        &[],
+        0,
+        move |peer, mut calls, stop, _| async move {
+            let sizes = || {
+                let c = peer.current.lock().unwrap();
+                c.groups[&a]
+                    .members
+                    .iter()
+                    .map(|id| c.windows[id].geometry.content_size.unwrap().height)
+                    .collect::<Vec<_>>()
+            };
+
+            // Background unfocused float does not block tiled emphasis on startup;
+            // mid-attempt float focus revokes the unsent tail while draining the in-flight receipt.
+            let first = call(&mut calls).await;
+            let Request::Edge(edge) = &first.request else {
+                panic!("expected stock edge");
+            };
+            assert_eq!(edge.travel, 16.);
+            peer.edit(Continuity::Continuous, |c| {
+                c.active_window = Some(float_key.clone());
+            });
+            quiet(&mut calls, 25).await;
+            handled(&peer, first, true);
+            quiet(&mut calls, 40).await;
+            assert_eq!(sizes(), [466., 434.]);
+
+            // Manual resize during float hold still teaches preferences quietly.
+            peer.vector(&[360., 540.]);
+            quiet(&mut calls, 40).await;
+            assert_eq!(sizes(), [360., 540.]);
+
+            // Returning to tiled focus resumes cleanly: w0 honors the learned 40% share ([360, 540]),
+            // and moving to w1 drives w1 to 70% ([270, 630]).
+            peer.focus(Some(0));
+            quiet(&mut calls, 30).await;
+            assert_eq!(sizes(), [360., 540.]);
+
+            peer.focus(Some(1));
+            handled(&peer, call(&mut calls).await, true);
+            handled(&peer, call(&mut calls).await, true);
+            quiet(&mut calls, 30).await;
+            assert_eq!(sizes(), [270., 630.]);
+
+            // Same-ID tile -> float holds without emitting any restore or resize command.
+            peer.edit(Continuity::Continuous, |c| {
+                let w1_key = c.groups[&a].members[1].clone();
+                c.windows.get_mut(&w1_key).unwrap().placement = Placement::Floating;
+            });
+            quiet(&mut calls, 35).await;
+            assert_eq!(sizes(), [270., 630.]);
+            peer.edit(Continuity::Continuous, |c| {
+                let w1_key = c.groups[&a].members[1].clone();
+                c.windows.get_mut(&w1_key).unwrap().placement = Placement::Tiled;
+            });
+            quiet(&mut calls, 35).await;
+            assert_eq!(sizes(), [270., 630.]);
+
+            // Held shutdown with floating window focused sends zero restores.
+            peer.edit(Continuity::Continuous, |c| {
+                c.active_window = Some(float_key);
+            });
+            quiet(&mut calls, 25).await;
+            stop.send(()).unwrap();
+            assert!(
+                calls.recv().await.is_none(),
+                "held shutdown with float focused must send zero restores"
+            );
+        },
+    )
+    .await;
+    result.unwrap();
+    assert!(
+        rows.iter()
+            .any(|r| r["type"] == "longcat-feedback" && r["hold_reason"] == "floating-focused"),
+        "expected floating-focused hold_reason in diagnostics"
+    );
+    assert!(
+        completed(&rows)
+            .iter()
+            .any(|a| a["result"]["end"]["Retired"] == "SizingPermissionChanged"),
+        "expected mid-attempt float to retire attempt via SizingPermissionChanged"
+    );
+    assert!(
+        rows.last().unwrap()["counters"]["guidance"]
+            .as_u64()
+            .unwrap()
+            >= 1,
+        "expected manual resize during float hold to teach guidance"
+    );
+
+    // Part 2: Opt-out (`ignore_floating = false`) still restores neutral on float focus.
+    let (c, a, float_key) = make_scene();
+    let unguarded = LongcatConfig {
+        focus_sizing: crate::config::FocusSizing::FollowFocus,
+        ignore_floating: false,
+        resize_debounce_ms: 10,
+        ..LongcatConfig::default()
+    };
+    let (result, _, _, _) = scripted(
+        c,
+        unguarded,
+        &[],
+        0,
+        move |peer, mut calls, stop, _| async move {
+            let sizes = || {
+                let c = peer.current.lock().unwrap();
+                c.groups[&a]
+                    .members
+                    .iter()
+                    .map(|id| c.windows[id].geometry.content_size.unwrap().height)
+                    .collect::<Vec<_>>()
+            };
+            handled(&peer, call(&mut calls).await, true);
+            handled(&peer, call(&mut calls).await, true);
+            quiet(&mut calls, 30).await;
+            assert_eq!(sizes(), [630., 270.]);
+
+            peer.edit(Continuity::Continuous, |c| {
+                c.active_window = Some(float_key);
+            });
+            handled(&peer, call(&mut calls).await, true);
+            quiet(&mut calls, 30).await;
+            assert_eq!(sizes(), [450., 450.]);
+
+            stop.send(()).unwrap();
+            assert!(calls.recv().await.is_none());
+        },
+    )
+    .await;
+    result.unwrap();
+}
+
+#[tokio::test]
+async fn follow_focus_ignore_workspace_switch_preserves_other_workspaces_while_sizing_active_workspace()
+ {
+    let mut c = capture(1, false, &[450., 450.]);
+    let a = c.groups.keys().next().unwrap().clone();
+    let mut lateral = a.clone();
+    lateral.position = NativeId::Number(1);
+    let mut b = a.clone();
+    b.workspace.native = NativeId::Text("ws-b".into());
+    let mut empty_ws = a.workspace.clone();
+    empty_ws.native = NativeId::Text("ws-empty".into());
+
+    for ws_key in [&b.workspace, &empty_ws] {
+        let mut ws = c.workspaces[&a.workspace].clone();
+        ws.key = ws_key.clone();
+        ws.active = false;
+        ws.focused = false;
+        c.workspaces.insert(ws.key.clone(), ws);
+    }
+
+    for (key, heights, x, prefix) in [
+        (&lateral, [450., 450.], 880., "l"),
+        (&b, [525., 375.], 20., "b"),
+    ] {
+        let mut group = c.groups[&a].clone();
+        group.key = key.clone();
+        let mut y = 50.;
+        for (i, id) in group.members.iter_mut().enumerate() {
+            let mut w = c.windows[id].clone();
+            w.key.native = NativeId::Text(format!("{prefix}{i}"));
+            w.workspace = Some(key.workspace.clone());
+            w.group = Some(key.clone());
+            w.active = false;
+            w.geometry.target_position = Some(Point { x, y });
+            w.geometry.content_size.as_mut().unwrap().height = heights[i];
+            y += heights[i] + if i % 2 == 0 { 20. } else { 35. };
+            id.clone_from(&w.key);
+            c.windows.insert(w.key.clone(), w);
+        }
+        c.groups.insert(key.clone(), group);
+    }
+
+    let ws_guarded = LongcatConfig {
+        focus_sizing: crate::config::FocusSizing::FollowFocus,
+        ignore_workspace_switch: true,
+        resize_debounce_ms: 10,
+        ..LongcatConfig::default()
+    };
+
+    let a_key = a.clone();
+    let l_key = lateral.clone();
+    let b_key = b.clone();
+    let empty_key = empty_ws.clone();
+    let (result, rows, _, _) = scripted(
+        c,
+        ws_guarded,
+        &[],
+        0,
+        move |peer, mut calls, stop, _| async move {
+            let focus = |key: &GroupKey, row: usize| {
+                peer.edit(Continuity::Continuous, |c| {
+                    c.active_window = Some(c.groups[key].members[row].clone());
+                });
+            };
+            let set_ws = |ws_key: &WorkspaceKey| {
+                peer.edit(Continuity::Continuous, |c| {
+                    for ws in c.workspaces.values_mut() {
+                        ws.focused = ws.key == *ws_key;
+                        ws.active = ws.focused;
+                    }
+                });
+            };
+            let sizes = |key: &GroupKey| {
+                let c = peer.current.lock().unwrap();
+                c.groups[key]
+                    .members
+                    .iter()
+                    .map(|id| c.windows[id].geometry.content_size.unwrap().height)
+                    .collect::<Vec<_>>()
+            };
+
+            // Startup on ws-a(A0) emphasizes A only; L and ws-b stay untouched.
+            handled(&peer, call(&mut calls).await, true);
+            handled(&peer, call(&mut calls).await, true);
+            quiet(&mut calls, 30).await;
+            assert_eq!(sizes(&a_key), [630., 270.]);
+            assert_eq!(sizes(&l_key), [450., 450.]);
+            assert_eq!(sizes(&b_key), [525., 375.]);
+
+            // Lateral move A0 -> L0 on ws-a neutralizes A and emphasizes L while leaving ws-b untouched.
+            focus(&l_key, 0);
+            let restore_a = call(&mut calls).await;
+            assert!(matches!(&restore_a.request, Request::Edge(e) if e.request.group == a_key));
+            handled(&peer, restore_a, true);
+            let probe_l = call(&mut calls).await;
+            assert!(matches!(&probe_l.request, Request::Edge(e) if e.request.group == l_key));
+            handled(&peer, probe_l, true);
+            let finish_l = call(&mut calls).await;
+            assert!(matches!(&finish_l.request, Request::Edge(e) if e.request.group == l_key));
+            handled(&peer, finish_l, true);
+            quiet(&mut calls, 30).await;
+            assert_eq!(sizes(&a_key), [450., 450.]);
+            assert_eq!(sizes(&l_key), [630., 270.]);
+            assert_eq!(sizes(&b_key), [525., 375.]);
+
+            // Switch ws-a -> ws-b (Order 1: workspaces-first mismatch then settled): emits ZERO commands!
+            set_ws(&b_key.workspace);
+            quiet(&mut calls, 25).await;
+            focus(&b_key, 0);
+            quiet(&mut calls, 30).await;
+            assert_eq!(sizes(&l_key), [630., 270.]);
+            assert_eq!(sizes(&b_key), [525., 375.]);
+
+            // Move within ws-b (B0 -> B1): sizes ws-b only while ws-a stays untouched!
+            focus(&b_key, 1);
+            let probe_b = call(&mut calls).await;
+            assert!(matches!(&probe_b.request, Request::Edge(e) if e.request.group == b_key));
+            handled(&peer, probe_b, true);
+            let finish_b = call(&mut calls).await;
+            assert!(matches!(&finish_b.request, Request::Edge(e) if e.request.group == b_key));
+            handled(&peer, finish_b, true);
+            quiet(&mut calls, 30).await;
+            assert_eq!(sizes(&a_key), [450., 450.]);
+            assert_eq!(sizes(&l_key), [630., 270.]);
+            assert_eq!(sizes(&b_key), [270., 630.]);
+
+            // Switch ws-b -> ws-a (Order 2: windows-first mismatch then settled): emits ZERO commands!
+            focus(&l_key, 0);
+            quiet(&mut calls, 25).await;
+            set_ws(&a_key.workspace);
+            quiet(&mut calls, 30).await;
+
+            // Empty workspace round-trip ws-a(L0) -> ws-empty(None) -> ws-a(L0): emits ZERO commands!
+            peer.edit(Continuity::Continuous, |c| {
+                for ws in c.workspaces.values_mut() {
+                    ws.focused = ws.key == empty_key;
+                    ws.active = ws.focused;
+                }
+                c.active_window = None;
+            });
+            quiet(&mut calls, 25).await;
+            peer.edit(Continuity::Continuous, |c| {
+                for ws in c.workspaces.values_mut() {
+                    ws.focused = ws.key == a_key.workspace;
+                    ws.active = ws.focused;
+                }
+                c.active_window = Some(c.groups[&l_key].members[0].clone());
+            });
+            quiet(&mut calls, 30).await;
+
+            // Final sizes remain intact and shutdown holds (zero restores).
+            assert_eq!(sizes(&a_key), [450., 450.]);
+            assert_eq!(sizes(&l_key), [630., 270.]);
+            assert_eq!(sizes(&b_key), [270., 630.]);
+            stop.send(()).unwrap();
+            assert!(
+                calls.recv().await.is_none(),
+                "ignore_workspace_switch shutdown must hold with zero restores"
+            );
+        },
+    )
+    .await;
+    result.unwrap();
+    for expected in [
+        "workspace-family-mismatch",
+        "workspace-switch",
+        "no-active-window",
+    ] {
+        assert!(
+            rows.iter()
+                .any(|r| r["type"] == "longcat-feedback" && r["hold_reason"] == expected),
+            "expected hold_reason={expected:?} in diagnostics"
+        );
+    }
+}

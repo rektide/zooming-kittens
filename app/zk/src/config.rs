@@ -84,6 +84,10 @@ fn default_reap_interval() -> u64 {
 }
 
 pub use crate::trigger::FocusSizing;
+#[cfg(any(
+    feature = "umbriel",
+    all(feature = "kitty", any(test, feature = "niri"))
+))]
 use crate::trigger::TriggerPolicy;
 
 #[cfg(feature = "kitty")]
@@ -155,8 +159,8 @@ impl Default for LongcatConfig {
     }
 }
 
+#[cfg(any(feature = "umbriel", all(test, feature = "kitty")))]
 impl LongcatConfig {
-    #[cfg_attr(not(test), allow(dead_code))] // Stage 2B wires Longcat runtime onto TriggerReducer.
     pub fn trigger_policy(&self) -> TriggerPolicy {
         TriggerPolicy {
             focus_sizing: self.focus_sizing,
@@ -377,8 +381,7 @@ impl Config {
     }
 
     /// Build the shared [`TriggerPolicy`] for Zoomer from `[zoom]` settings.
-    #[cfg(feature = "kitty")]
-    #[cfg_attr(not(test), allow(dead_code))] // Stage 2B wires Zoomer runtime onto TriggerReducer.
+    #[cfg(all(feature = "kitty", any(test, feature = "niri", feature = "umbriel")))]
     pub fn zoom_trigger_policy(&self) -> TriggerPolicy {
         TriggerPolicy {
             focus_sizing: self.zoom.focus_sizing.into(),

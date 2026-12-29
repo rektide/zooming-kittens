@@ -1,6 +1,9 @@
 //! Stock semantic bridge and geometry/policy composition. No sockets or tasks.
 use super::{bridge, native};
-use crate::config::{FocusSizing, LongcatConfig};
+use crate::{
+    config::LongcatConfig,
+    trigger::{ColumnQualifier, HoldReason, TriggerDisposition, TriggerDomain, TriggerReducer},
+};
 use std::{collections::BTreeMap, io};
 use zk_desktop as d;
 use zk_longcat::{self as p, feedback::*};
@@ -169,78 +172,32 @@ struct Slot {
     hold: Option<Hold>,
 }
 
-/// Current reported column, not an identity to reuse across a workspace switch.
-#[derive(PartialEq, Eq)]
-struct Column {
-    key: p::GroupKey,
-    members: Vec<d::WindowKey>,
-    context: String,
-}
+struct LongcatColumnQualifier<'a>(&'a BTreeMap<d::GroupKey, Slot>);
 
-#[derive(Default)]
-struct Navigation {
-    row: Option<(Column, d::WindowKey)>,
-    transition: Option<u64>,
-}
-
-impl Navigation {
-    fn observe(
-        &mut self,
-        c: &d::DesktopCapture,
-        slots: &BTreeMap<d::GroupKey, Slot>,
-    ) -> SizingPermission {
-        let next = c.active_window.as_ref().and_then(|id| {
-            let w = c.windows.get(id)?;
-            let ws = w.workspace.as_ref()?;
-            let group = w.group.as_ref()?;
-            let view = c.groups.get(group)?;
-            let slot = slots.get(group)?;
-            // Owned position updates can temporarily overlap not-yet-committed
-            // client sizes. Keep an existing cursor in that case, but never
-            // grant a new transition from an ambiguous axis.
-            let stable_axis = view.edge_eligibility == d::EdgeEligibility::Eligible
-                || (view.edge_eligibility == d::EdgeEligibility::AmbiguousAxis
-                    && matches!(slot.observed.motion, Motion::Owned(_))
-                    && self.row.as_ref().is_some_and(|(_, from)| from == id));
-            // The window and workspace families can arrive in either order.
-            // A mismatched pair must not turn a workspace switch into a row move.
-            (ws == &group.workspace
-                && c.workspaces
-                    .get(ws)
-                    .is_some_and(|ws| ws.focused && ws.active)
-                && w.placement == d::Placement::Tiled
-                && view.membership == d::Evidence::Reported
-                && stable_axis
-                && slot.members.contains(id))
-            .then(|| {
-                (
-                    Column {
-                        key: slot.observed.key.clone(),
-                        members: slot.members.clone(),
-                        context: slot.observed.context.clone(),
-                    },
-                    id.clone(),
-                )
-            })
-        });
-        self.transition = match (&self.row, &next) {
-            (Some((previous, from)), Some((column, to))) if previous == column => {
-                if from == to {
-                    self.transition
-                } else {
-                    Some(c.version.0)
-                }
-            }
-            _ => None,
-        };
-        self.row = next;
-        match (&self.row, self.transition) {
-            (Some((column, _)), Some(version)) => SizingPermission::RowTransition {
-                group: column.key.clone(),
-                version,
-            },
-            _ => SizingPermission::Hold,
-        }
+impl ColumnQualifier for LongcatColumnQualifier<'_> {
+    fn qualify(
+        &self,
+        capture: &d::DesktopCapture,
+        group_key: &d::GroupKey,
+        group: &d::GroupView,
+        active: &d::WindowKey,
+        previous_active: Option<&d::WindowKey>,
+    ) -> Option<String> {
+        let slot = self.0.get(group_key)?;
+        let window = capture.windows.get(active)?;
+        // Owned position updates can temporarily overlap not-yet-committed
+        // client sizes. Keep an existing cursor in that case, but never
+        // grant a new transition from an ambiguous axis.
+        let stable_axis = group.edge_eligibility == d::EdgeEligibility::Eligible
+            || (group.edge_eligibility == d::EdgeEligibility::AmbiguousAxis
+                && matches!(slot.observed.motion, Motion::Owned(_))
+                && previous_active == Some(active));
+        (window.placement == d::Placement::Tiled
+            && group.membership == d::Evidence::Reported
+            && stable_axis
+            && slot.members == group.members
+            && slot.members.contains(active))
+        .then(|| slot.observed.context.clone())
     }
 }
 
@@ -249,7 +206,8 @@ pub(super) struct Control {
     slots: BTreeMap<d::GroupKey, Slot>,
     config: LongcatConfig,
     lost_scope: Option<d::Scope>,
-    navigation: Navigation,
+    trigger: TriggerReducer,
+    hold_reason: Option<HoldReason>,
     pub stopping: bool,
     pub assessment: Vec<String>,
     assessment_dropped: u64,
@@ -276,7 +234,8 @@ impl Control {
             slots: BTreeMap::new(),
             config: config.clone(),
             lost_scope: None,
-            navigation: Navigation::default(),
+            trigger: TriggerReducer::new(config.trigger_policy()),
+            hold_reason: None,
             stopping: false,
             assessment: Vec::new(),
             assessment_dropped: 0,
@@ -288,7 +247,8 @@ impl Control {
             self.feedback.lose(reason, now).map_err(io::Error::other)?;
             self.lost_scope = Some(scope.clone());
             self.slots.clear();
-            self.navigation = Navigation::default();
+            self.trigger.reset();
+            self.hold_reason = None;
             self.note(format!(
                 "source authority lost: {reason}; fresh epoch required"
             ));
@@ -349,6 +309,8 @@ impl Control {
         }
         if self.lost_scope.is_some() {
             self.slots.clear();
+            self.trigger.reset();
+            self.hold_reason = None;
             self.lost_scope = None;
         }
         self.slots.retain(|k, _| c.groups.contains_key(k));
@@ -590,10 +552,48 @@ impl Control {
                 context: member_context(c, w),
             })
             .collect();
-        let sizing = match (self.config.focus_sizing, self.stopping) {
-            (FocusSizing::FollowFocus, _) => SizingPermission::FollowFocus,
-            (FocusSizing::StickyColumns, true) => SizingPermission::Hold,
-            (FocusSizing::StickyColumns, false) => self.navigation.observe(c, &self.slots),
+        let sizing = match self
+            .trigger
+            .observe(c, &LongcatColumnQualifier(&self.slots))
+        {
+            Ok(TriggerDisposition::Hold(reason)) => {
+                self.hold_reason = Some(reason);
+                SizingPermission::Hold
+            }
+            Ok(TriggerDisposition::Trigger(event)) => {
+                self.hold_reason = None;
+                if self.stopping {
+                    match event.domain {
+                        TriggerDomain::Global => SizingPermission::FollowFocus,
+                        TriggerDomain::Workspace(_) | TriggerDomain::Column(_) => {
+                            SizingPermission::Hold
+                        }
+                    }
+                } else {
+                    match event.domain {
+                        TriggerDomain::Global => SizingPermission::FollowFocus,
+                        TriggerDomain::Workspace(ws) => SizingPermission::WithinWorkspace {
+                            workspace: bridge::native_id(&ws.native),
+                        },
+                        TriggerDomain::Column(col) => {
+                            if let Some(slot) = self.slots.get(&col.group) {
+                                SizingPermission::RowTransition {
+                                    group: slot.observed.key.clone(),
+                                    version: event.version.0,
+                                }
+                            } else {
+                                self.hold_reason = Some(HoldReason::OutsideColumn);
+                                SizingPermission::Hold
+                            }
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                self.note(format!("focus trigger freshness error: {error}"));
+                self.hold_reason = Some(HoldReason::NotReady);
+                SizingPermission::Hold
+            }
         };
         self.feedback
             .observe_with_sizing(
@@ -847,6 +847,7 @@ impl Control {
             "focus_sizing":self.config.focus_sizing,
             "ignore_floating":self.config.ignore_floating,
             "ignore_workspace_switch":self.config.ignore_workspace_switch,
+            "hold_reason":self.hold_reason,
             "source":format!("{:?}",c.scope), "version":c.version.0, "ready":self.usable(c),
             "health":format!("windows={:?}, workspaces={:?}, outputs={:?}",c.windows_status,c.workspaces_status,c.outputs_status),
             "capability":"stock qualified internal edges; inferred geometry; no atomic/exact restore",

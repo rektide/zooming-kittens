@@ -20,16 +20,17 @@ pub enum FocusSizing {
 }
 
 /// Composable focus-trigger policy shared by Zoomer and Longcat.
+#[cfg(any(test, feature = "umbriel", all(feature = "niri", feature = "kitty")))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(not(test), allow(dead_code))] // Stage 2B wires Zoomer & Longcat runtime onto TriggerReducer.
 pub struct TriggerPolicy {
     pub focus_sizing: FocusSizing,
     pub ignore_floating: bool,
     pub ignore_workspace_switch: bool,
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // Stage 2B wires Zoomer & Longcat runtime onto TriggerReducer.
+#[cfg(any(test, feature = "umbriel", all(feature = "niri", feature = "kitty")))]
 impl TriggerPolicy {
+    #[cfg(test)]
     pub const fn longcat_default() -> Self {
         Self {
             focus_sizing: FocusSizing::StickyColumns,
@@ -38,6 +39,7 @@ impl TriggerPolicy {
         }
     }
 
+    #[cfg(test)]
     pub const fn zoomer_default() -> Self {
         Self {
             focus_sizing: FocusSizing::FollowFocus,
@@ -52,9 +54,13 @@ impl TriggerPolicy {
 }
 
 /// Explicit reason a focus observation did not authorize sizing or font commands.
+#[cfg(any(
+    feature = "umbriel",
+    all(feature = "niri", feature = "kitty"),
+    all(test, feature = "niri")
+))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-#[cfg_attr(not(test), allow(dead_code))] // Stage 2B wires Zoomer & Longcat runtime onto TriggerReducer.
 pub enum HoldReason {
     NotReady,
     FloatingFocused,
@@ -67,15 +73,23 @@ pub enum HoldReason {
     OutsideColumn,
 }
 
-#[cfg(any(feature = "niri", feature = "umbriel"))]
-#[cfg_attr(not(test), allow(dead_code))] // Stage 2B wires Zoomer & Longcat runtime onto TriggerReducer.
+#[cfg(any(
+    feature = "umbriel",
+    all(feature = "niri", feature = "kitty"),
+    all(test, feature = "niri")
+))]
 mod reducer {
     use super::{FocusSizing, HoldReason, TriggerPolicy};
     use std::fmt;
     use zk_desktop::{
-        DesktopCapture, Evidence, GroupKey, GroupView, Health, ObservationVersion, Placement,
-        Scope, WindowKey, WindowView, WorkspaceKey, WorkspaceView,
+        DesktopCapture, GroupKey, GroupView, Health, ObservationVersion, Placement, Scope,
+        WindowKey, WorkspaceKey, WorkspaceView,
     };
+    #[cfg(any(
+        test,
+        all(any(feature = "niri", feature = "umbriel"), feature = "kitty")
+    ))]
+    use zk_desktop::{Evidence, WindowView};
 
     /// Reported tiled column snapshot within one capture. Not reused across
     /// workspace switches, column renumbering, or membership changes.
@@ -148,9 +162,17 @@ mod reducer {
 
     /// Default column qualifier accepting any reported untabbed, non-fullscreen/maximized/minimized
     /// tiled column with at least two eligible members.
+    #[cfg(any(
+        test,
+        all(any(feature = "niri", feature = "umbriel"), feature = "kitty")
+    ))]
     #[derive(Debug, Clone, Copy, Default)]
     pub struct DefaultColumnQualifier;
 
+    #[cfg(any(
+        test,
+        all(any(feature = "niri", feature = "umbriel"), feature = "kitty")
+    ))]
     fn eligible_column_window(window: &WindowView) -> bool {
         window.placement == Placement::Tiled
             && !matches!(window.presentation.tabbed, Some(true))
@@ -161,6 +183,10 @@ mod reducer {
             && !matches!(window.presentation.minimized, Some(true))
     }
 
+    #[cfg(any(
+        test,
+        all(any(feature = "niri", feature = "umbriel"), feature = "kitty")
+    ))]
     impl ColumnQualifier for DefaultColumnQualifier {
         fn qualify(
             &self,
@@ -243,6 +269,7 @@ mod reducer {
             }
         }
 
+        #[cfg(any(test, feature = "umbriel"))]
         pub fn reset(&mut self) {
             self.scope = None;
             self.workspace_gate = WorkspaceGate::Unseen;
@@ -252,11 +279,12 @@ mod reducer {
             self.was_held = false;
         }
 
+        #[cfg(test)]
         pub fn policy(&self) -> TriggerPolicy {
             self.policy
         }
 
-        #[cfg(test)]
+        #[cfg(all(test, feature = "kitty"))]
         pub fn scope(&self) -> Option<&Scope> {
             self.scope.as_ref()
         }
@@ -576,13 +604,21 @@ mod reducer {
     }
 }
 
-#[cfg(any(feature = "niri", feature = "umbriel"))]
-#[cfg_attr(not(test), allow(unused_imports))]
-// Stage 2B wires Zoomer & Longcat runtime onto TriggerReducer.
-pub use reducer::{
-    ColumnQualifier, ColumnSnapshot, DefaultColumnQualifier, TriggerDisposition, TriggerDomain,
-    TriggerEvent, TriggerFreshnessError, TriggerReducer,
-};
+#[cfg(any(feature = "umbriel", all(test, feature = "niri")))]
+pub use reducer::ColumnQualifier;
+#[cfg(any(
+    all(any(feature = "niri", feature = "umbriel"), feature = "kitty"),
+    all(test, any(feature = "niri", feature = "umbriel"))
+))]
+pub use reducer::DefaultColumnQualifier;
+#[cfg(all(test, any(feature = "niri", feature = "umbriel")))]
+pub use reducer::{ColumnSnapshot, TriggerEvent, TriggerFreshnessError};
+#[cfg(any(
+    feature = "umbriel",
+    all(feature = "niri", feature = "kitty"),
+    all(test, feature = "niri")
+))]
+pub use reducer::{TriggerDisposition, TriggerDomain, TriggerReducer};
 
 #[cfg(test)]
 mod policy_tests {
@@ -626,6 +662,7 @@ mod policy_tests {
         );
     }
 
+    #[cfg(any(feature = "niri", feature = "umbriel"))]
     #[test]
     fn policy_enums_serialize_in_kebab_case() {
         assert_eq!(

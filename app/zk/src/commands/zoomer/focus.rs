@@ -26,6 +26,7 @@ struct FocusProjection {
     zoomed: BTreeMap<WindowKey, ZoomedWindow>,
 }
 
+#[cfg(test)]
 impl Default for FocusProjection {
     fn default() -> Self {
         Self::new(TriggerPolicy::zoomer_default())
@@ -52,10 +53,10 @@ impl FocusProjection {
 
     fn apply(&mut self, capture: &DesktopCapture, app_id: &str) -> io::Result<Vec<FocusEvent>> {
         let event = match self.reducer.observe(capture, &DefaultColumnQualifier) {
-            Err(_) => {
-                return Err(io::Error::other(
-                    "focus source lost freshness; stopping zoomer",
-                ));
+            Err(error) => {
+                return Err(io::Error::other(format!(
+                    "focus source lost freshness ({error}); stopping zoomer"
+                )));
             }
             Ok(TriggerDisposition::Hold(_)) => return Ok(Vec::new()),
             Ok(TriggerDisposition::Trigger(event)) => event,

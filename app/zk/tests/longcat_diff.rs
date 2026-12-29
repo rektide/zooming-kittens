@@ -9,16 +9,7 @@ use std::{
 };
 
 #[allow(clippy::too_many_arguments)]
-fn win(
-    id: &str,
-    workspace: &str,
-    row: i32,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    active: bool,
-) -> Value {
+fn win(id: &str, workspace: &str, row: i32, x: i32, y: i32, w: i32, h: i32, active: bool) -> Value {
     json!({
         "id": id,
         "workspace": workspace,
@@ -526,8 +517,8 @@ fn diff_cli_exits_nonzero_on_real_divergence_and_invalid_trace() {
 
 #[test]
 fn diff_cli_replays_real_headless_umbriel_wire_trace_from_file_and_stdin() {
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/real_umbriel_trace.jsonl");
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/real_umbriel_trace.jsonl");
     let dir = tempfile::tempdir().unwrap();
 
     // 1. Replay from file path with --simulate-handled (sticky-columns + follow-focus).
@@ -637,7 +628,11 @@ fn diff_cli_reconnect_restarting_at_wire_epoch_1_has_zero_mismatches_and_no_acti
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         let summary = rows.last().unwrap();
-        assert_eq!(summary["mismatches"], json!([]), "with_connection={with_connection}");
+        assert_eq!(
+            summary["mismatches"],
+            json!([]),
+            "with_connection={with_connection}"
+        );
         assert!(
             summary["matched_intents"].as_u64().unwrap() >= 2,
             "with_connection={with_connection}: expected intent in both intervals, got {summary}"
@@ -653,7 +648,11 @@ fn diff_cli_reconnect_restarting_at_wire_epoch_1_has_zero_mismatches_and_no_acti
             let rec = &rows[step_idx];
             assert_eq!(rec["step_index"], json!(step_idx));
             assert_eq!(rec["legacy_ready"], json!(false), "step {step_idx}: {rec}");
-            assert_eq!(rec["winstate_ready"], json!(false), "step {step_idx}: {rec}");
+            assert_eq!(
+                rec["winstate_ready"],
+                json!(false),
+                "step {step_idx}: {rec}"
+            );
             assert!(
                 rec.get("intent").is_none(),
                 "step {step_idx} must emit no action while !ready: {rec}"
@@ -662,4 +661,207 @@ fn diff_cli_reconnect_restarting_at_wire_epoch_1_has_zero_mismatches_and_no_acti
         assert_eq!(rows[10]["legacy_ready"], json!(true));
         assert_eq!(rows[10]["winstate_ready"], json!(true));
     }
+}
+
+#[test]
+fn diff_cli_trigger_guard_parity_for_ignore_floating_and_ignore_workspace_switch() {
+    let mut floater = win("floater", "ws-1", -1, 100, 100, 400, 300, false);
+    floater["floating"] = json!(true);
+    floater["column"] = json!(-1);
+    let mut floater_active = floater.clone();
+    floater_active["active"] = json!(true);
+    floater_active["focused"] = json!(true);
+
+    let trace = vec![
+        json!({"type":"epoch","at_ms":0,"epoch":1}),
+        // Step 1-3: initial ready census across ws-1 (focused, upper active) and ws-2.
+        json!({"type":"frame","at_ms":10,"position":1,"family":"windows","data":[
+            win("upper","ws-1",0,20,40,800,300,true),
+            win("lower","ws-1",1,20,360,800,300,false),
+            floater.clone(),
+            win("other-u","ws-2",0,20,40,800,300,false),
+            win("other-l","ws-2",1,20,360,800,300,false),
+        ]}),
+        json!({"type":"frame","at_ms":20,"position":2,"family":"workspaces","data":[
+            ws("ws-1",true,"upper"),
+            ws("ws-2",false,"other-u"),
+        ]}),
+        json!({"type":"frame","at_ms":30,"position":3,"family":"outputs","data":[output("OUT")]}),
+        // Step 4: quiet acquisition at 600ms (follow-focus emphasizes upper; sticky-columns arms).
+        json!({"type":"tick","at_ms":600}),
+        // Step 5: settle emphasized [420, 180] on ws-1.
+        json!({"type":"frame","at_ms":650,"position":4,"family":"windows","data":[
+            win("upper","ws-1",0,20,40,800,420,true),
+            win("lower","ws-1",1,20,480,800,180,false),
+            floater.clone(),
+            win("other-u","ws-2",0,20,40,800,300,false),
+            win("other-l","ws-2",1,20,360,800,300,false),
+        ]}),
+        json!({"type":"tick","at_ms":1250}),
+        // Step 7: focus floating window on ws-1.
+        // - follow-focus --ignore-floating: NavigationHold (zero intent)
+        // - follow-focus --no-ignore-floating: compiles restore intent
+        json!({"type":"frame","at_ms":1300,"position":5,"family":"windows","data":[
+            win("upper","ws-1",0,20,40,800,420,false),
+            win("lower","ws-1",1,20,480,800,180,false),
+            floater_active,
+            win("other-u","ws-2",0,20,40,800,300,false),
+            win("other-l","ws-2",1,20,360,800,300,false),
+        ]}),
+        // Step 8: return to ws-1 tiled `lower`.
+        json!({"type":"frame","at_ms":1400,"position":6,"family":"windows","data":[
+            win("upper","ws-1",0,20,40,800,420,false),
+            win("lower","ws-1",1,20,480,800,180,true),
+            floater.clone(),
+            win("other-u","ws-2",0,20,40,800,300,false),
+            win("other-l","ws-2",1,20,360,800,300,false),
+        ]}),
+        // Step 9-10: settle `lower` emphasis [180, 420] on ws-1 before switching workspaces.
+        json!({"type":"frame","at_ms":1450,"position":7,"family":"windows","data":[
+            win("upper","ws-1",0,20,40,800,180,false),
+            win("lower","ws-1",1,20,240,800,420,true),
+            floater.clone(),
+            win("other-u","ws-2",0,20,40,800,300,false),
+            win("other-l","ws-2",1,20,360,800,300,false),
+        ]}),
+        json!({"type":"tick","at_ms":2100}),
+        // Step 11-12: switch ws-1 -> ws-2 (`other-u` focused).
+        json!({"type":"frame","at_ms":2200,"position":8,"family":"workspaces","data":[
+            ws("ws-1",false,"lower"),
+            ws("ws-2",true,"other-u"),
+        ]}),
+        json!({"type":"frame","at_ms":2210,"position":9,"family":"windows","data":[
+            win("upper","ws-1",0,20,40,800,180,false),
+            win("lower","ws-1",1,20,240,800,420,false),
+            floater.clone(),
+            win("other-u","ws-2",0,20,40,800,300,true),
+            win("other-l","ws-2",1,20,360,800,300,false),
+        ]}),
+        // Step 13: move within ws-2 (`other-u` -> `other-l`) -> compiles intent on ws-2!
+        json!({"type":"frame","at_ms":2300,"position":10,"family":"windows","data":[
+            win("upper","ws-1",0,20,40,800,180,false),
+            win("lower","ws-1",1,20,240,800,420,false),
+            floater,
+            win("other-u","ws-2",0,20,40,800,300,false),
+            win("other-l","ws-2",1,20,360,800,300,true),
+        ]}),
+    ];
+
+    let step_record = |out: &Output, idx: usize| -> Value {
+        let stdout = String::from_utf8(out.stdout.clone()).unwrap();
+        stdout
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .find(|v| v.get("step_index") == Some(&json!(idx)))
+            .unwrap_or_else(|| panic!("missing step {idx} in {stdout}"))
+    };
+
+    // 1. follow-focus + --ignore-floating (default): step 7 (float focus) MUST emit no intent.
+    let guarded = run_diff_file(
+        &trace,
+        &[
+            "--focus-sizing",
+            "follow-focus",
+            "--ignore-floating",
+            "--simulate-handled",
+            "--verbose",
+        ],
+    );
+    assert!(
+        guarded.status.success(),
+        "guarded stderr={}\nstdout={}",
+        String::from_utf8_lossy(&guarded.stderr),
+        String::from_utf8_lossy(&guarded.stdout)
+    );
+    let guarded_summary = parse_summary(&guarded);
+    assert_eq!(guarded_summary["mismatches"], json!([]));
+    assert!(
+        step_record(&guarded, 7).get("intent").is_none(),
+        "ignore_floating must hold on float step: {}",
+        step_record(&guarded, 7)
+    );
+
+    // 2. follow-focus + --no-ignore-floating: step 7 (float focus) MUST compile restore intent.
+    let unguarded = run_diff_file(
+        &trace,
+        &[
+            "--focus-sizing",
+            "follow-focus",
+            "--no-ignore-floating",
+            "--simulate-handled",
+            "--verbose",
+        ],
+    );
+    assert!(
+        unguarded.status.success(),
+        "unguarded stderr={}\nstdout={}",
+        String::from_utf8_lossy(&unguarded.stderr),
+        String::from_utf8_lossy(&unguarded.stdout)
+    );
+    let unguarded_summary = parse_summary(&unguarded);
+    assert_eq!(unguarded_summary["mismatches"], json!([]));
+    assert!(
+        step_record(&unguarded, 7).get("intent").is_some(),
+        "no-ignore-floating must emit restore intent on float step: {}",
+        step_record(&unguarded, 7)
+    );
+
+    // 3. follow-focus + --ignore-workspace-switch: steps 11-12 (ws switch) emit zero intent;
+    //    step 13 (within ws-2) compiles intent scoped to ws-2!
+    let ws_guarded = run_diff_file(
+        &trace,
+        &[
+            "--focus-sizing",
+            "follow-focus",
+            "--ignore-workspace-switch",
+            "--simulate-handled",
+            "--verbose",
+        ],
+    );
+    assert!(
+        ws_guarded.status.success(),
+        "ws_guarded stderr={}\nstdout={}",
+        String::from_utf8_lossy(&ws_guarded.stderr),
+        String::from_utf8_lossy(&ws_guarded.stdout)
+    );
+    let ws_summary = parse_summary(&ws_guarded);
+    assert_eq!(ws_summary["mismatches"], json!([]));
+    assert!(
+        step_record(&ws_guarded, 11).get("intent").is_none()
+            && step_record(&ws_guarded, 12).get("intent").is_none(),
+        "ignore_workspace_switch must hold across workspace switch steps"
+    );
+    assert_eq!(
+        step_record(&ws_guarded, 13)["intent"]["group"],
+        json!("text:ws-2/number:0"),
+        "within-workspace move on ws-2 must target ws-2 only: {}",
+        step_record(&ws_guarded, 13)
+    );
+
+    // 4. sticky-columns + both guards enabled: zero mismatches and step 13 compiles ws-2/0!
+    let sticky_both = run_diff_file(
+        &trace,
+        &[
+            "--focus-sizing",
+            "sticky-columns",
+            "--ignore-floating",
+            "--ignore-workspace-switch",
+            "--simulate-handled",
+            "--verbose",
+        ],
+    );
+    assert!(
+        sticky_both.status.success(),
+        "sticky_both stderr={}\nstdout={}",
+        String::from_utf8_lossy(&sticky_both.stderr),
+        String::from_utf8_lossy(&sticky_both.stdout)
+    );
+    let sticky_summary = parse_summary(&sticky_both);
+    assert_eq!(sticky_summary["mismatches"], json!([]));
+    assert_eq!(
+        step_record(&sticky_both, 13)["intent"]["group"],
+        json!("text:ws-2/number:0"),
+        "sticky-columns + ignore_workspace_switch must fire on first row move after switch: {}",
+        step_record(&sticky_both, 13)
+    );
 }
