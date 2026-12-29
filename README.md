@@ -5,6 +5,8 @@ description: Compositor-driven window sizing and terminal font automation.
 resource: README.md
 status: maintained
 sources:
+  - resource: agy://4cea8993-4c88-491b-b95e-1d290521f605
+    title: Add optional sticky-columns focus trigger for Zoomer, independent of Longcat focus_sizing
   - resource: opencode://ses_dc637a79fffenejM95D47UYx8a
     title: Implement default sticky-column sizing on stock Umbriel without restructuring Longcat
   - resource: "opencode://ses_de8d5392fffeAq1N9nBVfnWGtH"
@@ -86,7 +88,16 @@ Automatically adjusts terminal font size when a window gains or loses focus. Thr
 | **Multiplicative** | `--zoom-multiplicative 1.5` | 1.5x on focus, /1.5 on blur |
 | **Absolute** | `--zoom-absolute 18` | Set to 18pt on focus, restore on blur |
 
-Use `--zoom-step-size` to break large adjustments into smaller increments for smoother transitions.
+Use `--zoom-step-size` to break large adjustments into smaller increments for smoother transitions (or set it equal to the full delta to apply in one command without intermediate redraws).
+
+By default, Zoomer follows every focus change (`follow-focus`). Pass
+`--zoom-focus-sizing sticky-columns` (or `--focus-sizing sticky-columns` on
+`zk zoomer`), set `ZK_ZOOM__FOCUS_SIZING=sticky-columns`, or configure
+`[zoom] focus_sizing = "sticky-columns"` to trigger font changes only when
+moving between rows within the same tiled column. Startup, lateral column moves,
+workspace switches, and floating/tabbed/maximized windows leave each column's
+achieved font sizes untouched. This setting is independent of
+`[longcat] focus_sizing`.
 
 ```bash
 # Additive zoom: +6pt on focus, -6pt on blur
@@ -98,8 +109,8 @@ zk zoomer --zoom-absolute 18
 # Multiplicative with stepped transitions
 zk zoomer --zoom-multiplicative 1.5 --zoom-step-size 2
 
-# Umbriel: +3pt on focus, independent of a separate Longcat process
-zk zoomer --backend umbriel --zoom-additive 3 --zoom-step-size 3
+# Umbriel: +3pt on row moves within a column, leaving other columns sticky
+zk zoomer --backend umbriel --zoom-focus-sizing sticky-columns --zoom-additive 3 --zoom-step-size 3
 ```
 
 Backend selection defaults to niri. Use Ctrl-C/SIGINT for orderly restoration

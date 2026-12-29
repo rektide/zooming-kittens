@@ -64,6 +64,7 @@ pub async fn run_zoomer(
 ) -> Result<(), Box<dyn std::error::Error>> {
     if verbosity.log_window_events() {
         eprintln!("Starting zoomer for app_id: {}", app_id);
+        eprintln!("Focus sizing: {}", config.zoom.focus_sizing.as_str());
         if let Some(zoom_type) = config.zoom.active_type() {
             match zoom_type {
                 crate::config::ZoomType::Absolute => {
@@ -98,9 +99,10 @@ pub async fn run_zoomer(
     let kitty_registry = crate::kitty::KittyRegistry::new(registry_config);
     kitty_registry.start_reaper().await;
 
+    let focus_sizing = config.zoom.focus_sizing;
     let mut zoomer = KittyResizer::with_zoom_config(kitty_registry, config.zoom);
 
-    // Each slot is one indivisible transition (at most blur + focus). Never
+    // Each slot is one indivisible transition (blurs then optional focus). Never
     // block observation behind kitty I/O or silently coalesce skipped focuses.
     let (sender, receiver) = mpsc::channel(focus::QUEUE_CAPACITY);
     let events = ReceiverStream::new(receiver).flat_map(futures::stream::iter);
@@ -122,7 +124,7 @@ pub async fn run_zoomer(
                     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut,
                         "zoomer restore deadline elapsed; font state may need manual correction"))?
             }
-            result = focus::feed(observer, &app_id, sender) => result.map_err(Into::into),
+            result = focus::feed(observer, &app_id, focus_sizing, sender) => result.map_err(Into::into),
             result = &mut processing => result,
         }
     }

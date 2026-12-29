@@ -5,8 +5,10 @@ description: Target-bound kitty authentication, niri and Umbriel focus zoom, ack
 resource: terminal/README.md
 status: implemented
 generated: { at: 2026-10-15, by: 'model:zai-coding-plan/glm-5.3#high' }
-updated: { at: 2026-11-12, by: 'model:openai/gpt-6.1-sol#high' }
+updated: { at: 2026-12-29, by: 'model:google/gemini-neon#xhigh' }
 sources:
+  - resource: agy://4cea8993-4c88-491b-b95e-1d290521f605
+    title: Add optional sticky-columns focus trigger for Zoomer across niri and Umbriel, independent of Longcat focus_sizing
   - resource: opencode://ses_e310ffa7fffeeG5JUHl4w0WCiE
     title: Implement Umbriel focus zoom, correct failed-focus blur, replace external-helper auth with target-bound key discovery and verify feature isolation
   - resource: file:///home/rektide/archive/kovidgoyal/kitty/kitty/child.py
@@ -37,9 +39,9 @@ sources:
   application converts its loaded configuration into it. The single baseline
   font-size `OnceLock` remains in `kitty::conf_parser`.
 - [`zoomer`](zoomer/src/lib.rs), package `zk-zoomer`, owns `ZoomConfig`,
-  `ZoomType` and the resizer policy over any `FontPort` transport. Its
-  input is a stream of `FocusEvent::Focus` or `FocusEvent::Blur`, each
-  carrying a `FocusTarget { id: String, pid: Option<i32> }`. IDs are opaque
+  `ZoomFocusSizing`, `ZoomType` and the resizer policy over any `FontPort`
+  transport. Its input is a stream of `FocusEvent::Focus` or `FocusEvent::Blur`,
+  each carrying a `FocusTarget { id: String, pid: Option<i32> }`. IDs are opaque
   diagnostic labels, not niri IDs. Blur carries the original terminal target.
   Neither crate depends on niri.
 
@@ -121,15 +123,39 @@ no font send succeeded. The replacement is verified with synthetic proc fixtures
 and a fake Unix socket, including an empty `PATH` and invalid inherited key.
 Live retesting of this correction remains the parent's responsibility.
 
-### Focus acquisition
+### Focus acquisition and sticky-columns mode
 
-Acquisition binds the first current windows census, not Umbriel's unseen epoch-0
+Zoomer's focus trigger policy is configured independently of Longcat's
+`[longcat].focus_sizing` via `[zoom].focus_sizing`, `ZK_ZOOM__FOCUS_SIZING`, or
+`--zoom-focus-sizing` (`--focus-sizing` alias on `zk zoomer`). The default is
+`follow-focus`, preserving blur/focus updates on every focus transition.
+
+In `sticky-columns` mode (supported on both niri and Umbriel), the focus bridge
+requires both `windows` and `workspaces` families to be current in the same
+epoch and tracks the focused window's reported tiled column (workspace, column
+position, and ordered members, excluding floating, tabbed, fullscreen,
+maximized, and minimized states):
+
+- Startup, lateral column moves, workspace switches (regardless of windows vs
+  workspaces arrival order), floating or unfocused windows, and column topology
+  changes only arm or disarm the cursor and emit zero font events.
+- Navigating between distinct rows within the same unchanged multi-window
+  column blurs any other zoomed terminal in that column (including across
+  mixed-app rows or after re-entering on another row) and focuses the new row
+  when it matches `app_id`, while leaving zoomed terminals in other columns and
+  workspaces untouched.
+- Orderly SIGINT shutdown still restores every acknowledged font offset across
+  all columns so restarting Zoomer cannot compound previous adjustments.
+
+Acquisition binds the first current windows census (and current workspaces
+census in `sticky-columns` mode), not Umbriel's unseen epoch-0
 placeholder. Exactly the pristine initial Umbriel `EpochChanged` marker is
 permitted; later discontinuities, stale captures, epoch changes, lag and source
 closure stop control. Startup checks queued continuity evidence before using
 the latest capture, so a healthy reconnect cannot hide prior loss and synthesize
 focus. Native observation remains bounded (64 semantic updates by default),
-with a separate 32-slot transition queue; one slot holds at most blur + focus.
+with a separate 32-slot transition queue; one slot holds one indivisible
+transition (blurs then optional focus).
 Overflow stops the zoomer rather than coalescing or blocking behind kitty I/O.
 
 ### Orderly shutdown is not desktop blur

@@ -4,7 +4,7 @@ pub mod config;
 pub mod plan;
 pub mod resizer;
 
-pub use config::{ZoomConfig, ZoomType};
+pub use config::{ZoomConfig, ZoomFocusSizing, ZoomType};
 pub use plan::{
     AppliedEffect, FontAdjustment, FontOp, MAX_PLAN_STEPS, PlanEvent, WindowState, ZoomPlan,
 };

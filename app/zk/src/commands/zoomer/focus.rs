@@ -1,24 +1,109 @@
 //! App-owned semantic focus projection. Loss stops control, not a synthetic blur.
-use std::io;
+use std::{collections::BTreeMap, io};
 use tokio::sync::mpsc;
 use zk_desktop::{
-    Backend, Continuity, DesktopCapture, DesktopUpdate, Epoch, Health, LossReason, NativeId,
-    Observer, Scope, WindowKey,
+    Backend, Continuity, DesktopCapture, DesktopUpdate, Epoch, Evidence, GroupKey, Health,
+    LossReason, NativeId, Observer, Placement, Scope, WindowKey, WindowView,
 };
-use zk_zoomer::{FocusEvent, FocusTarget};
+use zk_zoomer::{FocusEvent, FocusTarget, ZoomFocusSizing};
 
 pub(super) const QUEUE_CAPACITY: usize = 32;
 
+/// Reported tiled column identity within one capture. Not reused across
+/// workspace switches, column renumbering, or membership changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Column {
+    group: GroupKey,
+    members: Vec<WindowKey>,
+}
+
 #[derive(Default)]
 struct FocusProjection {
+    policy: ZoomFocusSizing,
     scope: Option<Scope>,
+    /// Follow-focus mode: currently focused matching window.
     focused: Option<(WindowKey, FocusTarget)>,
+    /// Sticky-columns mode: currently armed `(column, focused_window)` cursor,
+    /// tracked regardless of `app_id` so mixed-app columns work consistently.
+    column_cursor: Option<(Column, WindowKey)>,
+    /// Sticky-columns mode: windows this run has emitted `Focus` for without a
+    /// subsequent `Blur`, keeping the original `FocusTarget` for blur.
+    zoomed: BTreeMap<WindowKey, FocusTarget>,
+}
+
+fn focus_target(window: &WindowView) -> FocusTarget {
+    FocusTarget {
+        id: match &window.key.native {
+            NativeId::Number(id) => id.to_string(),
+            NativeId::Text(id) => id.clone(),
+        },
+        pid: window.pid,
+    }
+}
+
+fn eligible_column_window(window: &WindowView) -> bool {
+    window.placement == Placement::Tiled
+        && !matches!(window.presentation.tabbed, Some(true))
+        && !matches!(window.presentation.tab_hidden, Some(true))
+        && !matches!(window.presentation.fullscreen, Some(true))
+        && !matches!(window.presentation.maximized, Some(true))
+        && !matches!(window.presentation.maximized_to_edges, Some(true))
+        && !matches!(window.presentation.minimized, Some(true))
+}
+
+fn column_member(capture: &DesktopCapture) -> Option<(Column, WindowKey)> {
+    let key = capture.active_window.as_ref()?;
+    let window = capture.windows.get(key)?;
+    if !eligible_column_window(window) {
+        return None;
+    }
+    let workspace = window.workspace.as_ref()?;
+    let group_key = window.group.as_ref()?;
+    if workspace != &group_key.workspace {
+        return None;
+    }
+    // Window and workspace families can arrive in either order; require both
+    // to agree so a workspace switch cannot be mistaken for a row transition.
+    let ws_view = capture.workspaces.get(workspace)?;
+    if !ws_view.focused || !ws_view.active || ws_view.grouping != Evidence::Reported {
+        return None;
+    }
+    let group_view = capture.groups.get(group_key)?;
+    if group_view.membership != Evidence::Reported
+        || group_view.members.len() < 2
+        || !group_view.members.contains(key)
+        || !group_view.members.iter().all(|member| {
+            capture
+                .windows
+                .get(member)
+                .is_some_and(eligible_column_window)
+        })
+    {
+        return None;
+    }
+    Some((
+        Column {
+            group: group_key.clone(),
+            members: group_view.members.clone(),
+        },
+        key.clone(),
+    ))
 }
 
 impl FocusProjection {
+    fn new(policy: ZoomFocusSizing) -> Self {
+        Self {
+            policy,
+            ..Self::default()
+        }
+    }
+
     fn apply(&mut self, capture: &DesktopCapture, app_id: &str) -> io::Result<Vec<FocusEvent>> {
+        let workspaces_stale = self.policy == ZoomFocusSizing::StickyColumns
+            && matches!(capture.workspaces_status.health, Health::Stale(_));
         if !capture.connected
             || matches!(capture.windows_status.health, Health::Stale(_))
+            || workspaces_stale
             || self
                 .scope
                 .as_ref()
@@ -31,6 +116,24 @@ impl FocusProjection {
         if !capture.windows_status.is_current() {
             // Initial acquisition is unknown, not known-empty/no-focus.
             return Ok(Vec::new());
+        }
+        if self.policy == ZoomFocusSizing::StickyColumns {
+            if !capture.workspaces_status.is_current()
+                || capture
+                    .windows_status
+                    .stamp
+                    .is_none_or(|stamp| stamp.epoch != capture.scope.epoch)
+                || capture
+                    .workspaces_status
+                    .stamp
+                    .is_none_or(|stamp| stamp.epoch != capture.scope.epoch)
+            {
+                return Ok(Vec::new());
+            }
+            // Umbriel starts at an unseen epoch 0, before its first native epoch.
+            // Bind only after both required families are current in that epoch.
+            self.scope.get_or_insert_with(|| capture.scope.clone());
+            return Ok(self.apply_sticky_columns(capture, app_id));
         }
         // Umbriel starts at an unseen epoch 0, before its first native epoch.
         // Bind only a usable windows census, never that acquisition placeholder.
@@ -48,17 +151,68 @@ impl FocusProjection {
             events.push(FocusEvent::Blur { window });
         }
         if let Some(window) = next {
-            let target = FocusTarget {
-                id: match &window.key.native {
-                    NativeId::Number(id) => id.to_string(),
-                    NativeId::Text(id) => id.clone(),
-                },
-                pid: window.pid,
-            };
+            let target = focus_target(window);
             self.focused = Some((window.key.clone(), target.clone()));
             events.push(FocusEvent::Focus { window: target });
         }
         Ok(events)
+    }
+
+    fn apply_sticky_columns(&mut self, capture: &DesktopCapture, app_id: &str) -> Vec<FocusEvent> {
+        self.zoomed
+            .retain(|key, _| capture.windows.contains_key(key));
+
+        let next = column_member(capture);
+        let same_column_row_move = matches!(
+            (&self.column_cursor, &next),
+            (Some((prev_col, prev_key)), Some((next_col, next_key)))
+                if prev_col == next_col && prev_key != next_key
+        );
+        self.column_cursor = next.clone();
+        if !same_column_row_move {
+            return Vec::new();
+        }
+        let Some((column, focused_key)) = next else {
+            return Vec::new();
+        };
+        let focused_target = capture
+            .windows
+            .get(&focused_key)
+            .filter(|window| window.app_id.as_deref() == Some(app_id))
+            .map(focus_target);
+
+        let mut events = Vec::new();
+        let to_blur: Vec<WindowKey> = column
+            .members
+            .iter()
+            .filter(|member| *member != &focused_key && self.zoomed.contains_key(*member))
+            .cloned()
+            .collect();
+        for member in to_blur {
+            if let Some(target) = self.zoomed.remove(&member) {
+                if focused_target
+                    .as_ref()
+                    .is_some_and(|next| next.pid.is_some() && next.pid == target.pid)
+                {
+                    continue;
+                }
+                events.push(FocusEvent::Blur { window: target });
+            }
+        }
+        if let Some(target) = focused_target {
+            // Always emit Focus on a qualifying transition so a failed/partial
+            // earlier zoom can retry; ZoomResizer is idempotent when already zoomed.
+            let emit_target = if let Some(existing) = self.zoomed.get(&focused_key) {
+                existing.clone()
+            } else {
+                self.zoomed.insert(focused_key, target.clone());
+                target
+            };
+            events.push(FocusEvent::Focus {
+                window: emit_target,
+            });
+        }
+        events
     }
 }
 
@@ -74,9 +228,10 @@ fn deliver(sender: &mpsc::Sender<Vec<FocusEvent>>, events: Vec<FocusEvent>) -> i
 pub(super) async fn feed(
     mut observer: Observer,
     app_id: &str,
+    policy: ZoomFocusSizing,
     sender: mpsc::Sender<Vec<FocusEvent>>,
 ) -> io::Result<()> {
-    let mut projection = FocusProjection::default();
+    let mut projection = FocusProjection::new(policy);
     let initial = observer.current();
     let mut version = initial.version;
     let mut initial_epoch_seen = false;
@@ -303,7 +458,12 @@ mod tests {
             if queued {
                 publish();
             }
-            let task = tokio::spawn(feed(observer, "kitty", sender));
+            let task = tokio::spawn(feed(
+                observer,
+                "kitty",
+                ZoomFocusSizing::FollowFocus,
+                sender,
+            ));
             if !queued {
                 tokio::task::yield_now().await;
                 publish();
@@ -359,7 +519,11 @@ mod tests {
             Continuity::Discontinuous(LossReason::EpochChanged),
         ));
         let (sender, mut receiver) = mpsc::channel(QUEUE_CAPACITY);
-        assert!(feed(observer, "kitty", sender).await.is_err());
+        assert!(
+            feed(observer, "kitty", ZoomFocusSizing::FollowFocus, sender)
+                .await
+                .is_err()
+        );
         assert!(receiver.recv().await.is_none());
     }
 
@@ -511,7 +675,7 @@ mod tests {
         }
         let (sender, _receiver) = mpsc::channel(QUEUE_CAPACITY);
         assert!(
-            feed(observer, "kitty", sender)
+            feed(observer, "kitty", ZoomFocusSizing::FollowFocus, sender)
                 .await
                 .unwrap_err()
                 .to_string()
@@ -521,7 +685,7 @@ mod tests {
         drop(publisher);
         let (sender, _receiver) = mpsc::channel(QUEUE_CAPACITY);
         assert!(
-            feed(observer, "kitty", sender)
+            feed(observer, "kitty", ZoomFocusSizing::FollowFocus, sender)
                 .await
                 .unwrap_err()
                 .to_string()
@@ -546,7 +710,12 @@ mod tests {
             before = after;
         }
         let (sender, mut receiver) = mpsc::channel(QUEUE_CAPACITY);
-        let task = tokio::spawn(feed(observer, "kitty", sender));
+        let task = tokio::spawn(feed(
+            observer,
+            "kitty",
+            ZoomFocusSizing::FollowFocus,
+            sender,
+        ));
         assert_eq!(
             receiver.recv().await.unwrap(),
             vec![FocusEvent::Focus { window: target(2) }]
@@ -561,7 +730,12 @@ mod tests {
         let initial = Arc::new(capture(Some(1)));
         let (publisher, observer) = Publisher::new(initial.clone(), 8);
         let (sender, mut receiver) = mpsc::channel(QUEUE_CAPACITY);
-        let task = tokio::spawn(feed(observer, "kitty", sender));
+        let task = tokio::spawn(feed(
+            observer,
+            "kitty",
+            ZoomFocusSizing::FollowFocus,
+            sender,
+        ));
         assert_eq!(
             receiver.recv().await.unwrap(),
             vec![FocusEvent::Focus { window: target(1) }]
@@ -599,5 +773,668 @@ mod tests {
             ]
         );
         assert!(receiver.recv().await.is_none());
+    }
+
+    struct ColumnSpec<'a> {
+        workspace: u64,
+        column: u64,
+        windows: &'a [(u64, &'a str, i32)],
+    }
+
+    fn tiled_capture(
+        backend: Backend,
+        focused_workspace: u64,
+        active_window: Option<u64>,
+        columns: &[ColumnSpec<'_>],
+    ) -> DesktopCapture {
+        let scope = Scope {
+            source: SourceId::new(backend, "fixture"),
+            epoch: Epoch(1),
+        };
+        let mut capture = DesktopCapture::empty(scope.clone(), Capabilities::READ_ONLY);
+        let stamp = Some(FamilyStamp {
+            epoch: scope.epoch,
+            position: 1,
+        });
+        capture.windows_status = FamilyStatus {
+            stamp,
+            health: Health::Current,
+        };
+        capture.workspaces_status = FamilyStatus {
+            stamp,
+            health: Health::Current,
+        };
+        let make_ws = |ws: u64| WorkspaceKey {
+            scope: scope.clone(),
+            native: match backend {
+                Backend::Niri => NativeId::Number(ws),
+                Backend::Umbriel => NativeId::Text(format!("ws-{ws}")),
+            },
+        };
+        let make_win = |id: u64| WindowKey {
+            scope: scope.clone(),
+            native: match backend {
+                Backend::Niri => NativeId::Number(id),
+                Backend::Umbriel => NativeId::Text(format!("wayland:0x{id:x}")),
+            },
+        };
+        for spec in columns {
+            let ws_key = make_ws(spec.workspace);
+            capture
+                .workspaces
+                .entry(ws_key.clone())
+                .or_insert_with(|| WorkspaceView {
+                    key: ws_key.clone(),
+                    name: Some(format!("ws-{}", spec.workspace)),
+                    output: Some("DP-1".into()),
+                    active: spec.workspace == focused_workspace,
+                    focused: spec.workspace == focused_workspace,
+                    layout: Some("scrolling".into()),
+                    geometry: None,
+                    grouping: Evidence::Reported,
+                });
+            let group_key = GroupKey {
+                workspace: ws_key.clone(),
+                position: NativeId::Number(spec.column),
+            };
+            let mut members = Vec::new();
+            for &(id, app, pid) in spec.windows {
+                let win_key = make_win(id);
+                members.push(win_key.clone());
+                let active = active_window == Some(id);
+                capture.windows.insert(
+                    win_key.clone(),
+                    WindowView {
+                        key: win_key.clone(),
+                        workspace: Some(ws_key.clone()),
+                        group: Some(group_key.clone()),
+                        output: Some(OutputKey {
+                            scope: scope.clone(),
+                            name: "DP-1".into(),
+                        }),
+                        presentation: Presentation {
+                            tabbed: (backend == Backend::Umbriel).then_some(false),
+                            tab_hidden: (backend == Backend::Umbriel).then_some(false),
+                            fullscreen: (backend == Backend::Umbriel).then_some(false),
+                            maximized: (backend == Backend::Umbriel).then_some(false),
+                            maximized_to_edges: (backend == Backend::Umbriel).then_some(false),
+                            minimized: (backend == Backend::Umbriel).then_some(false),
+                            ..Presentation::default()
+                        },
+                        placement: Placement::Tiled,
+                        title: None,
+                        app_id: Some(app.into()),
+                        pid: Some(pid),
+                        active,
+                        geometry: Geometry::default(),
+                    },
+                );
+                if active {
+                    capture.active_window = Some(win_key);
+                }
+            }
+            capture.groups.insert(
+                group_key.clone(),
+                GroupView {
+                    key: group_key,
+                    members,
+                    secondary_axis: Some(Axis::Vertical),
+                    membership: Evidence::Reported,
+                    bounds: None,
+                    geometry_evidence: Evidence::Inferred,
+                    edge_eligibility: if backend == Backend::Umbriel {
+                        EdgeEligibility::Eligible
+                    } else {
+                        EdgeEligibility::NotSupported
+                    },
+                },
+            );
+        }
+        capture
+    }
+
+    fn sticky_target(backend: Backend, id: u64, pid: i32) -> FocusTarget {
+        FocusTarget {
+            id: match backend {
+                Backend::Niri => id.to_string(),
+                Backend::Umbriel => format!("wayland:0x{id:x}"),
+            },
+            pid: Some(pid),
+        }
+    }
+
+    #[test]
+    fn sticky_columns_triggers_only_on_same_column_row_moves_across_both_backends() {
+        let layout = [
+            ColumnSpec {
+                workspace: 1,
+                column: 0,
+                windows: &[(1, "kitty", 101), (2, "kitty", 102)],
+            },
+            ColumnSpec {
+                workspace: 1,
+                column: 1,
+                windows: &[(3, "kitty", 103), (4, "kitty", 104)],
+            },
+            ColumnSpec {
+                workspace: 1,
+                column: 2,
+                windows: &[(5, "kitty", 105)],
+            },
+            ColumnSpec {
+                workspace: 2,
+                column: 0,
+                windows: &[(6, "kitty", 106), (7, "kitty", 107)],
+            },
+        ];
+        for backend in [Backend::Niri, Backend::Umbriel] {
+            let mut reducer = FocusProjection::new(ZoomFocusSizing::StickyColumns);
+            // Startup on A1: arm only, zero events.
+            assert!(
+                reducer
+                    .apply(&tiled_capture(backend, 1, Some(1), &layout), "kitty")
+                    .unwrap()
+                    .is_empty()
+            );
+            // A1 -> A2 in column A: zoom A2; A1 was never zoomed so no blur.
+            assert_eq!(
+                reducer
+                    .apply(&tiled_capture(backend, 1, Some(2), &layout), "kitty")
+                    .unwrap(),
+                vec![FocusEvent::Focus {
+                    window: sticky_target(backend, 2, 102)
+                }]
+            );
+            // A2 -> A1 in column A: blur A2, focus A1.
+            assert_eq!(
+                reducer
+                    .apply(&tiled_capture(backend, 1, Some(1), &layout), "kitty")
+                    .unwrap(),
+                vec![
+                    FocusEvent::Blur {
+                        window: sticky_target(backend, 2, 102)
+                    },
+                    FocusEvent::Focus {
+                        window: sticky_target(backend, 1, 101)
+                    },
+                ]
+            );
+            // Lateral move A1 -> B1: zero events; A1 stays zoomed.
+            assert!(
+                reducer
+                    .apply(&tiled_capture(backend, 1, Some(3), &layout), "kitty")
+                    .unwrap()
+                    .is_empty()
+            );
+            // Row move B1 -> B2 in column B: zoom B2 only; A1 remains untouched.
+            assert_eq!(
+                reducer
+                    .apply(&tiled_capture(backend, 1, Some(4), &layout), "kitty")
+                    .unwrap(),
+                vec![FocusEvent::Focus {
+                    window: sticky_target(backend, 4, 104)
+                }]
+            );
+            // Lateral move to single-window column C1: zero events.
+            assert!(
+                reducer
+                    .apply(&tiled_capture(backend, 1, Some(5), &layout), "kitty")
+                    .unwrap()
+                    .is_empty()
+            );
+            // Workspace switch ws1 -> ws2 with workspaces arriving before windows: zero events.
+            assert!(
+                reducer
+                    .apply(&tiled_capture(backend, 2, Some(5), &layout), "kitty")
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                reducer
+                    .apply(&tiled_capture(backend, 2, Some(6), &layout), "kitty")
+                    .unwrap()
+                    .is_empty()
+            );
+            // Within-column move D1 -> D2 on ws2: zooms D2 only.
+            assert_eq!(
+                reducer
+                    .apply(&tiled_capture(backend, 2, Some(7), &layout), "kitty")
+                    .unwrap(),
+                vec![FocusEvent::Focus {
+                    window: sticky_target(backend, 7, 107)
+                }]
+            );
+            // Workspace return ws2 -> ws1 with windows arriving before workspaces: zero events.
+            assert!(
+                reducer
+                    .apply(&tiled_capture(backend, 2, Some(4), &layout), "kitty")
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                reducer
+                    .apply(&tiled_capture(backend, 1, Some(4), &layout), "kitty")
+                    .unwrap()
+                    .is_empty()
+            );
+            // Within-column move B2 -> B1 on ws1: blurs B2 and focuses B1; A1 & D2 stay zoomed.
+            assert_eq!(
+                reducer
+                    .apply(&tiled_capture(backend, 1, Some(3), &layout), "kitty")
+                    .unwrap(),
+                vec![
+                    FocusEvent::Blur {
+                        window: sticky_target(backend, 4, 104)
+                    },
+                    FocusEvent::Focus {
+                        window: sticky_target(backend, 3, 103)
+                    },
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn sticky_columns_handles_mixed_app_columns_and_nonadjacent_jumps() {
+        let layout = [
+            ColumnSpec {
+                workspace: 1,
+                column: 0,
+                windows: &[(1, "kitty", 101), (2, "browser", 102), (3, "kitty", 103)],
+            },
+            ColumnSpec {
+                workspace: 1,
+                column: 1,
+                windows: &[(4, "browser", 104), (5, "kitty", 105)],
+            },
+        ];
+        let mut reducer = FocusProjection::new(ZoomFocusSizing::StickyColumns);
+        // Start on kitty1, jump to kitty3 in same column -> Focus(kitty3).
+        assert!(
+            reducer
+                .apply(
+                    &tiled_capture(Backend::Umbriel, 1, Some(1), &layout),
+                    "kitty"
+                )
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            reducer
+                .apply(
+                    &tiled_capture(Backend::Umbriel, 1, Some(3), &layout),
+                    "kitty"
+                )
+                .unwrap(),
+            vec![FocusEvent::Focus {
+                window: sticky_target(Backend::Umbriel, 3, 103)
+            }]
+        );
+        // Move up from kitty3 to browser in the SAME column -> Blur(kitty3).
+        assert_eq!(
+            reducer
+                .apply(
+                    &tiled_capture(Backend::Umbriel, 1, Some(2), &layout),
+                    "kitty"
+                )
+                .unwrap(),
+            vec![FocusEvent::Blur {
+                window: sticky_target(Backend::Umbriel, 3, 103)
+            }]
+        );
+        // Move up from browser to kitty1 in the SAME column -> Focus(kitty1).
+        assert_eq!(
+            reducer
+                .apply(
+                    &tiled_capture(Backend::Umbriel, 1, Some(1), &layout),
+                    "kitty"
+                )
+                .unwrap(),
+            vec![FocusEvent::Focus {
+                window: sticky_target(Backend::Umbriel, 1, 101)
+            }]
+        );
+        // Move laterally from kitty1 to browser2 in DIFFERENT column -> zero events.
+        assert!(
+            reducer
+                .apply(
+                    &tiled_capture(Backend::Umbriel, 1, Some(4), &layout),
+                    "kitty"
+                )
+                .unwrap()
+                .is_empty()
+        );
+        // Re-enter col 0 on browser (cross-column -> arms browser, zero events; kitty1 still zoomed).
+        assert!(
+            reducer
+                .apply(
+                    &tiled_capture(Backend::Umbriel, 1, Some(2), &layout),
+                    "kitty"
+                )
+                .unwrap()
+                .is_empty()
+        );
+        // Move browser -> kitty3 in col 0: blurs previously-zoomed sibling kitty1 and focuses kitty3.
+        assert_eq!(
+            reducer
+                .apply(
+                    &tiled_capture(Backend::Umbriel, 1, Some(3), &layout),
+                    "kitty"
+                )
+                .unwrap(),
+            vec![
+                FocusEvent::Blur {
+                    window: sticky_target(Backend::Umbriel, 1, 101)
+                },
+                FocusEvent::Focus {
+                    window: sticky_target(Backend::Umbriel, 3, 103)
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn sticky_columns_ignores_floats_tabbed_maximized_and_topology_churn() {
+        let base_layout = [ColumnSpec {
+            workspace: 1,
+            column: 0,
+            windows: &[(1, "kitty", 101), (2, "kitty", 102)],
+        }];
+        let mut reducer = FocusProjection::new(ZoomFocusSizing::StickyColumns);
+        let with_float = |active: Option<u64>, focus_float: bool| {
+            let mut c = tiled_capture(Backend::Umbriel, 1, active, &base_layout);
+            let float_key = WindowKey {
+                scope: c.scope.clone(),
+                native: NativeId::Text("wayland:0x99".into()),
+            };
+            let ws_key = c.workspaces.keys().next().unwrap().clone();
+            c.windows.insert(
+                float_key.clone(),
+                WindowView {
+                    key: float_key.clone(),
+                    workspace: Some(ws_key),
+                    group: None,
+                    output: None,
+                    presentation: Presentation::default(),
+                    placement: Placement::Floating,
+                    title: None,
+                    app_id: Some("kitty".into()),
+                    pid: Some(999),
+                    active: focus_float,
+                    geometry: Geometry::default(),
+                },
+            );
+            if focus_float {
+                c.active_window = Some(float_key);
+            }
+            c
+        };
+
+        // Background unfocused float does not prevent column navigation.
+        assert!(
+            reducer
+                .apply(&with_float(Some(1), false), "kitty")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            reducer.apply(&with_float(Some(2), false), "kitty").unwrap(),
+            vec![FocusEvent::Focus {
+                window: sticky_target(Backend::Umbriel, 2, 102)
+            }]
+        );
+        // Focusing the floating kitty disarms with zero events; returning to row 1 only arms.
+        assert!(
+            reducer
+                .apply(&with_float(None, true), "kitty")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            reducer
+                .apply(&with_float(Some(1), false), "kitty")
+                .unwrap()
+                .is_empty()
+        );
+        // Now row 1 -> row 2 triggers (re-emitting Focus for row 2; ZoomResizer is idempotent).
+        assert_eq!(
+            reducer.apply(&with_float(Some(2), false), "kitty").unwrap(),
+            vec![FocusEvent::Focus {
+                window: sticky_target(Backend::Umbriel, 2, 102)
+            }]
+        );
+
+        // Tabbed column produces zero events even when switching active row.
+        let mut tabbed1 = tiled_capture(Backend::Umbriel, 1, Some(1), &base_layout);
+        for w in tabbed1.windows.values_mut() {
+            w.presentation.tabbed = Some(true);
+        }
+        let mut tabbed2 = tiled_capture(Backend::Umbriel, 1, Some(2), &base_layout);
+        for w in tabbed2.windows.values_mut() {
+            w.presentation.tabbed = Some(true);
+        }
+        assert!(reducer.apply(&tabbed1, "kitty").unwrap().is_empty());
+        assert!(reducer.apply(&tabbed2, "kitty").unwrap().is_empty());
+
+        // Adding a 3rd window changes column membership -> rearms with zero events;
+        // subsequent move to row 1 blurs previously-zoomed row 2 and focuses row 1.
+        let expanded = [ColumnSpec {
+            workspace: 1,
+            column: 0,
+            windows: &[(1, "kitty", 101), (2, "kitty", 102), (3, "kitty", 103)],
+        }];
+        assert!(
+            reducer
+                .apply(
+                    &tiled_capture(Backend::Umbriel, 1, Some(3), &expanded),
+                    "kitty"
+                )
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            reducer
+                .apply(
+                    &tiled_capture(Backend::Umbriel, 1, Some(1), &expanded),
+                    "kitty"
+                )
+                .unwrap(),
+            vec![
+                FocusEvent::Blur {
+                    window: sticky_target(Backend::Umbriel, 2, 102)
+                },
+                FocusEvent::Focus {
+                    window: sticky_target(Backend::Umbriel, 1, 101)
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn sticky_columns_shared_pid_siblings_avoid_redundant_blur_then_focus() {
+        let layout = [ColumnSpec {
+            workspace: 1,
+            column: 0,
+            windows: &[(1, "kitty", 100), (2, "kitty", 100), (3, "kitty", 200)],
+        }];
+        let mut reducer = FocusProjection::new(ZoomFocusSizing::StickyColumns);
+        assert!(
+            reducer
+                .apply(&tiled_capture(Backend::Niri, 1, Some(3), &layout), "kitty")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            reducer
+                .apply(&tiled_capture(Backend::Niri, 1, Some(1), &layout), "kitty")
+                .unwrap(),
+            vec![FocusEvent::Focus {
+                window: sticky_target(Backend::Niri, 1, 100)
+            }]
+        );
+        // Move W1 (pid 100) -> W2 (pid 100): skip Blur(100), only emit Focus(W2).
+        assert_eq!(
+            reducer
+                .apply(&tiled_capture(Backend::Niri, 1, Some(2), &layout), "kitty")
+                .unwrap(),
+            vec![FocusEvent::Focus {
+                window: sticky_target(Backend::Niri, 2, 100)
+            }]
+        );
+        // Move W2 (pid 100) -> W3 (pid 200): now blur pid 100 and focus pid 200.
+        assert_eq!(
+            reducer
+                .apply(&tiled_capture(Backend::Niri, 1, Some(3), &layout), "kitty")
+                .unwrap(),
+            vec![
+                FocusEvent::Blur {
+                    window: sticky_target(Backend::Niri, 2, 100)
+                },
+                FocusEvent::Focus {
+                    window: sticky_target(Backend::Niri, 3, 200)
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn sticky_columns_waits_for_both_families_and_errors_on_stale_workspaces() {
+        let layout = [ColumnSpec {
+            workspace: 1,
+            column: 0,
+            windows: &[(1, "kitty", 101), (2, "kitty", 102)],
+        }];
+        let mut reducer = FocusProjection::new(ZoomFocusSizing::StickyColumns);
+        let mut windows_only = tiled_capture(Backend::Umbriel, 1, Some(1), &layout);
+        windows_only.workspaces_status = FamilyStatus::default();
+        assert!(reducer.apply(&windows_only, "kitty").unwrap().is_empty());
+        assert!(reducer.scope.is_none());
+
+        let ready1 = tiled_capture(Backend::Umbriel, 1, Some(1), &layout);
+        assert!(reducer.apply(&ready1, "kitty").unwrap().is_empty());
+        assert!(reducer.scope.is_some());
+
+        let ready2 = tiled_capture(Backend::Umbriel, 1, Some(2), &layout);
+        assert_eq!(
+            reducer.apply(&ready2, "kitty").unwrap(),
+            vec![FocusEvent::Focus {
+                window: sticky_target(Backend::Umbriel, 2, 102)
+            }]
+        );
+
+        let mut stale_ws = ready2;
+        stale_ws.workspaces_status.health = Health::Stale(LossReason::Disconnected);
+        assert!(reducer.apply(&stale_ws, "kitty").is_err());
+    }
+
+    #[tokio::test]
+    async fn sticky_columns_resizer_keeps_columns_zoomed_and_restores_all_on_shutdown() {
+        use futures::StreamExt;
+        use std::sync::Mutex;
+        use zk_kitty::{ZoomingResult, conf_parser::set_baseline_font_size};
+        use zk_zoomer::{FontAdjustment, FontOp, FontPort, ZoomConfig, ZoomResizer};
+
+        struct RecordingPort(Mutex<Vec<(i32, FontAdjustment)>>);
+        impl FontPort for &RecordingPort {
+            async fn adjust_font(
+                &self,
+                pid: i32,
+                adjustment: FontAdjustment,
+            ) -> Result<ZoomingResult, Box<dyn std::error::Error + Send + Sync>> {
+                self.0.lock().unwrap().push((pid, adjustment));
+                Ok(ZoomingResult::Success {
+                    pid,
+                    font_adjustment: String::new(),
+                })
+            }
+        }
+
+        let layout = [
+            ColumnSpec {
+                workspace: 1,
+                column: 0,
+                windows: &[(1, "kitty", 101), (2, "kitty", 102)],
+            },
+            ColumnSpec {
+                workspace: 1,
+                column: 1,
+                windows: &[(3, "kitty", 103), (4, "kitty", 104)],
+            },
+        ];
+        let mut projection = FocusProjection::new(ZoomFocusSizing::StickyColumns);
+        let mut events = Vec::new();
+        for active in [1, 2, 3, 4, 1, 2] {
+            events.extend(
+                projection
+                    .apply(
+                        &tiled_capture(Backend::Umbriel, 1, Some(active), &layout),
+                        "kitty",
+                    )
+                    .unwrap(),
+            );
+        }
+
+        set_baseline_font_size(12.0);
+        let port = RecordingPort(Mutex::new(Vec::new()));
+        let mut resizer = ZoomResizer::with_zoom_config(
+            &port,
+            ZoomConfig {
+                focus_sizing: ZoomFocusSizing::StickyColumns,
+                additive: Some(3.0),
+                step_size: 3.0,
+                ..ZoomConfig::default()
+            },
+        );
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let mut stop = Some(stop);
+        let stream = futures::stream::iter(events).chain(futures::stream::poll_fn(move |_| {
+            if let Some(stop) = stop.take() {
+                let _ = stop.send(());
+            }
+            std::task::Poll::Pending
+        }));
+        resizer
+            .process_events_until(stream, async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+
+        // A1->A2 zooms 102 (+3); A2->B1 noop; B1->B2 zooms 104 (+3); B2->A1 noop;
+        // A1->A2 is idempotent on already-zoomed 102 (zero commands); shutdown
+        // restores both 102 (-3) and 104 (-3).
+        assert_eq!(
+            *port.0.lock().unwrap(),
+            vec![
+                (
+                    102,
+                    FontAdjustment {
+                        op: FontOp::Add,
+                        amount: 3.0
+                    }
+                ),
+                (
+                    104,
+                    FontAdjustment {
+                        op: FontOp::Add,
+                        amount: 3.0
+                    }
+                ),
+                (
+                    102,
+                    FontAdjustment {
+                        op: FontOp::Sub,
+                        amount: 3.0
+                    }
+                ),
+                (
+                    104,
+                    FontAdjustment {
+                        op: FontOp::Sub,
+                        amount: 3.0
+                    }
+                ),
+            ]
+        );
     }
 }

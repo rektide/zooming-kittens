@@ -14,7 +14,7 @@ use commands::systemd::{GenerateSystemdCommand, generate_systemd_service};
 use commands::zoomer::run_zoomer;
 #[cfg(feature = "kitty")]
 use commands::{ConfSizeCommand, FontCommand};
-use config::{CliArgs, CliZoomArgs, Config, Verbosity};
+use config::{CliArgs, CliZoomArgs, Config, FocusSizing, Verbosity};
 #[cfg(feature = "kitty")]
 use kitty::KittyRegistry;
 
@@ -141,6 +141,14 @@ enum CliSubcommand {
             help = "Step size for zoom operations (default: 1)"
         )]
         zoom_step_size: Option<f64>,
+
+        #[arg(
+            long,
+            visible_alias = "focus-sizing",
+            value_enum,
+            help = "Focus-triggered zoom policy (default: follow-focus; sticky-columns only adjusts on row moves within a column)"
+        )]
+        zoom_focus_sizing: Option<FocusSizing>,
     },
     #[cfg_attr(feature = "kitty", command(subcommand))]
     #[command(about = "Manually control kitty font sizes")]
@@ -218,6 +226,13 @@ struct Args {
     )]
     zoom_step_size: f64,
 
+    #[arg(
+        long,
+        value_enum,
+        help = "Focus-triggered zoom policy (default: follow-focus; sticky-columns only adjusts on row moves within a column)"
+    )]
+    zoom_focus_sizing: Option<FocusSizing>,
+
     #[command(subcommand)]
     command: Option<CliSubcommand>,
 }
@@ -239,6 +254,7 @@ impl Args {
     /// Convert to CliZoomArgs for config loading
     fn to_zoom_args(&self) -> CliZoomArgs {
         CliZoomArgs {
+            focus_sizing: self.zoom_focus_sizing,
             absolute: self.zoom_absolute,
             additive: self.zoom_additive,
             multiplicative: self.zoom_multiplicative,
@@ -315,9 +331,11 @@ async fn main() -> std::io::Result<()> {
         zoom_additive,
         zoom_multiplicative,
         zoom_step_size,
+        zoom_focus_sizing,
     }) = args.command
     {
         let zoom_args = CliZoomArgs {
+            focus_sizing: zoom_focus_sizing.or(args.zoom_focus_sizing),
             absolute: zoom_absolute,
             additive: zoom_additive,
             multiplicative: zoom_multiplicative,
@@ -386,6 +404,7 @@ mod cli_tests {
             default.command,
             Some(CliSubcommand::Zoomer {
                 backend: Backend::Niri,
+                zoom_focus_sizing: None,
                 ..
             })
         ));
@@ -398,6 +417,8 @@ mod cli_tests {
             "3",
             "--zoom-step-size",
             "3",
+            "--zoom-focus-sizing",
+            "sticky-columns",
         ])
         .unwrap();
         assert!(matches!(
@@ -406,8 +427,25 @@ mod cli_tests {
                 backend: Backend::Umbriel,
                 zoom_additive: Some(3.0),
                 zoom_step_size: Some(3.0),
+                zoom_focus_sizing: Some(FocusSizing::StickyColumns),
                 ..
             })
         ));
+        let alias =
+            Args::try_parse_from(["zk", "zoomer", "--focus-sizing", "sticky-columns"]).unwrap();
+        assert!(matches!(
+            alias.command,
+            Some(CliSubcommand::Zoomer {
+                zoom_focus_sizing: Some(FocusSizing::StickyColumns),
+                ..
+            })
+        ));
+        let top_level =
+            Args::try_parse_from(["zk", "--zoom-focus-sizing", "sticky-columns"]).unwrap();
+        assert_eq!(
+            top_level.zoom_focus_sizing,
+            Some(FocusSizing::StickyColumns)
+        );
+        assert!(Args::try_parse_from(["zk", "zoomer", "--zoom-focus-sizing", "nope"]).is_err());
     }
 }

@@ -8,10 +8,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 #[cfg(feature = "kitty")]
 pub use zk_kitty::RegistryConfig;
-#[cfg(feature = "kitty")]
-pub use zk_zoomer::ZoomConfig;
 #[cfg(all(feature = "kitty", any(test, feature = "niri", feature = "umbriel")))]
 pub use zk_zoomer::ZoomType;
+#[cfg(feature = "kitty")]
+pub use zk_zoomer::{ZoomConfig, ZoomFocusSizing};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub enum Verbosity {
@@ -83,13 +83,26 @@ fn default_reap_interval() -> u64 {
     300 // 5 minutes
 }
 
-/// Focus-triggered sizing policy for stock Umbriel.
+/// Focus-triggered sizing policy (`sticky-columns` or `follow-focus`).
+///
+/// Longcat defaults to `sticky-columns`; Zoomer keeps its own `ZoomFocusSizing`
+/// (defaulting to `follow-focus`) so both remain independently configurable.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub enum FocusSizing {
     #[default]
     StickyColumns,
     FollowFocus,
+}
+
+#[cfg(feature = "kitty")]
+impl From<FocusSizing> for ZoomFocusSizing {
+    fn from(value: FocusSizing) -> Self {
+        match value {
+            FocusSizing::StickyColumns => Self::StickyColumns,
+            FocusSizing::FollowFocus => Self::FollowFocus,
+        }
+    }
 }
 
 /// Longcat configuration for managing window sizes in columns.
@@ -152,6 +165,7 @@ fn default_resize_debounce_ms() -> u64 {
 #[derive(Debug, Clone, Default)]
 #[cfg_attr(not(feature = "kitty"), allow(dead_code))]
 pub struct CliZoomArgs {
+    pub focus_sizing: Option<FocusSizing>,
     pub absolute: Option<f64>,
     pub additive: Option<f64>,
     pub multiplicative: Option<f64>,
@@ -279,6 +293,9 @@ impl Config {
         // Apply CLI zoom args if provided (overrides config file)
         #[cfg(feature = "kitty")]
         if let Some(zoom) = zoom_args {
+            if let Some(focus_sizing) = zoom.focus_sizing {
+                config.zoom.focus_sizing = focus_sizing.into();
+            }
             if zoom.absolute.is_some() {
                 config.zoom.absolute = zoom.absolute;
                 config.zoom.additive = None;
@@ -380,5 +397,52 @@ mod tests {
         assert!(config.validate().is_ok());
         assert_eq!(config.active_type(), None);
         assert_eq!(config.value(), None);
+        assert_eq!(config.focus_sizing, ZoomFocusSizing::FollowFocus);
+    }
+
+    #[test]
+    fn zoom_and_longcat_focus_sizing_are_independently_configurable() {
+        let default = Config::default();
+        assert_eq!(default.longcat.focus_sizing, FocusSizing::StickyColumns);
+        assert_eq!(default.zoom.focus_sizing, ZoomFocusSizing::FollowFocus);
+
+        let figment = Figment::new()
+            .merge(Toml::string(
+                "[longcat]\nfocus_sizing = \"follow-focus\"\n[zoom]\nfocus_sizing = \"sticky-columns\"\nadditive = 3.0\n",
+            ));
+        let loaded: Config = figment.extract().unwrap();
+        assert_eq!(loaded.longcat.focus_sizing, FocusSizing::FollowFocus);
+        assert_eq!(loaded.zoom.focus_sizing, ZoomFocusSizing::StickyColumns);
+
+        let opposite: Config = Figment::new()
+            .merge(Toml::string(
+                "[longcat]\nfocus_sizing = \"sticky-columns\"\n[zoom]\nfocus_sizing = \"follow-focus\"\n",
+            ))
+            .extract()
+            .unwrap();
+        assert_eq!(opposite.longcat.focus_sizing, FocusSizing::StickyColumns);
+        assert_eq!(opposite.zoom.focus_sizing, ZoomFocusSizing::FollowFocus);
+    }
+
+    #[test]
+    fn zoom_focus_sizing_cli_override_only_applies_when_explicit() {
+        let mut config: Config = Figment::new()
+            .merge(Toml::string("[zoom]\nfocus_sizing = \"sticky-columns\"\n"))
+            .extract()
+            .unwrap();
+        let omitted = CliZoomArgs::default();
+        if let Some(focus_sizing) = omitted.focus_sizing {
+            config.zoom.focus_sizing = focus_sizing.into();
+        }
+        assert_eq!(config.zoom.focus_sizing, ZoomFocusSizing::StickyColumns);
+
+        let explicit = CliZoomArgs {
+            focus_sizing: Some(FocusSizing::FollowFocus),
+            ..CliZoomArgs::default()
+        };
+        if let Some(focus_sizing) = explicit.focus_sizing {
+            config.zoom.focus_sizing = focus_sizing.into();
+        }
+        assert_eq!(config.zoom.focus_sizing, ZoomFocusSizing::FollowFocus);
     }
 }

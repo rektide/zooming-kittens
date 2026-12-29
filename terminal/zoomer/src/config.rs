@@ -8,11 +8,34 @@ pub enum ZoomType {
     Multiplicative,
 }
 
+/// Focus-triggered policy for terminal font adjustments.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ZoomFocusSizing {
+    /// Adjust font size whenever focus moves to or from a matching window.
+    #[default]
+    FollowFocus,
+    /// Only adjust font size when focus moves between rows in the same column,
+    /// leaving each column's achieved font sizes intact across column switches,
+    /// workspace changes, and floating or unfocused windows.
+    StickyColumns,
+}
+
+impl ZoomFocusSizing {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FollowFocus => "follow-focus",
+            Self::StickyColumns => "sticky-columns",
+        }
+    }
+}
+
 /// Plain policy values. Loading files, environment and CLI overrides belongs to
 /// the application, not this library.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ZoomConfig {
+    pub focus_sizing: ZoomFocusSizing,
     pub absolute: Option<f64>,
     pub additive: Option<f64>,
     pub multiplicative: Option<f64>,
@@ -22,6 +45,7 @@ pub struct ZoomConfig {
 impl Default for ZoomConfig {
     fn default() -> Self {
         Self {
+            focus_sizing: ZoomFocusSizing::default(),
             absolute: None,
             additive: None,
             multiplicative: None,
@@ -105,5 +129,20 @@ impl ZoomConfig {
 
     pub fn is_configured(&self) -> bool {
         self.active_type().is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn focus_sizing_defaults_to_follow_focus_and_formats_kebab_case() {
+        assert_eq!(
+            ZoomConfig::default().focus_sizing,
+            ZoomFocusSizing::FollowFocus
+        );
+        assert_eq!(ZoomFocusSizing::FollowFocus.as_str(), "follow-focus");
+        assert_eq!(ZoomFocusSizing::StickyColumns.as_str(), "sticky-columns");
     }
 }

@@ -111,10 +111,22 @@ fn zoomer_backend_cli_is_available_even_without_its_features() {
     let text = String::from_utf8(help.stdout).unwrap();
     assert!(text.contains("--backend"), "{text}");
     assert!(text.contains("niri") && text.contains("umbriel"), "{text}");
+    assert!(text.contains("--zoom-focus-sizing"), "{text}");
+    assert!(
+        text.contains("sticky-columns") && text.contains("follow-focus"),
+        "{text}"
+    );
     let invalid = invoke(&["zoomer", "--backend", "guess"]);
     assert!(!invalid.status.success());
     assert!(
         String::from_utf8(invalid.stderr)
+            .unwrap()
+            .contains("invalid value")
+    );
+    let invalid_policy = invoke(&["zoomer", "--zoom-focus-sizing", "guess"]);
+    assert!(!invalid_policy.status.success());
+    assert!(
+        String::from_utf8(invalid_policy.stderr)
             .unwrap()
             .contains("invalid value")
     );

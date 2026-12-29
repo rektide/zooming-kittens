@@ -52,6 +52,13 @@ reap_interval_secs = 300
 # =============================================================================
 
 [zoom]
+# Focus-triggered zoom policy, independent of [longcat].focus_sizing:
+#   "follow-focus"   (default) Adjust font size whenever focus moves to/from a matching window.
+#   "sticky-columns" Only adjust font size when focus moves between rows within the same
+#                    tiled column. Startup, lateral column moves, workspace switches, and
+#                    floating/tabbed/maximized windows leave each column's font sizes intact.
+focus_sizing = "follow-focus"
+
 # Configure how font size changes when focus moves between windows
 # Only ONE zoom type may be configured (absolute, additive, or multiplicative)
 
@@ -133,8 +140,10 @@ resize_debounce_ms = 500
 #   export ZK_APP_ID="my-terminal"
 #   export ZK_VERBOSE="true"
 #   export ZK_SOCKET_TIMEOUT_SECS="10"
+#   export ZK_ZOOM__FOCUS_SIZING="sticky-columns"
 #   export ZK_ZOOM__ADDITIVE="8.0"
 #   export ZK_ZOOM__STEP_SIZE="2"
+#   export ZK_LONGCAT__FOCUS_SIZING="follow-focus"
 #   export ZK_LONGCAT__ACTIVE_HEIGHT_PROPORTION="0.6"
 #   export ZK_LONGCAT__OTHER_HEIGHT_PROPORTION="0.4"
 #   export ZK_LONGCAT__RESIZE_DEBOUNCE_MS="750"
