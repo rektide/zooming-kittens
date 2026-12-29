@@ -104,7 +104,7 @@ pub async fn run_zoomer(
     let kitty_registry = crate::kitty::KittyRegistry::new(registry_config);
     kitty_registry.start_reaper().await;
 
-    let focus_sizing = config.zoom.focus_sizing;
+    let trigger_policy = config.zoom_trigger_policy();
     let mut zoomer = KittyResizer::with_zoom_config(kitty_registry, config.zoom);
 
     // Each slot is one indivisible transition (blurs then optional focus). Never
@@ -129,7 +129,7 @@ pub async fn run_zoomer(
                     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut,
                         "zoomer restore deadline elapsed; font state may need manual correction"))?
             }
-            result = focus::feed(observer, &app_id, focus_sizing, sender) => result.map_err(Into::into),
+            result = focus::feed(observer, &app_id, trigger_policy, sender) => result.map_err(Into::into),
             result = &mut processing => result,
         }
     }

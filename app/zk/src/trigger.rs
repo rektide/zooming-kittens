@@ -256,6 +256,11 @@ mod reducer {
             self.policy
         }
 
+        #[cfg(test)]
+        pub fn scope(&self) -> Option<&Scope> {
+            self.scope.as_ref()
+        }
+
         fn hold_and_clear(&mut self, reason: HoldReason) -> TriggerDisposition {
             self.column_cursor = None;
             self.active_transition = None;
