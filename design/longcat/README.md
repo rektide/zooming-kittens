@@ -4,9 +4,11 @@ title: Bringing Longcat back
 description: Window-sizing work, upstream research and separately tracked activity and entity integrations.
 resource: design/longcat/README.md
 status: active
-updated: { at: 2026-12-03, by: 'model:openai/gpt-6.2-sol' }
+updated: { at: 2026-12-29, by: 'model:google/gemini-neon#xhigh' }
 generated: { at: 2026-10-22, by: 'model:openai/gpt-6-astra#medium' }
 sources:
+  - resource: agy://4cea8993-4c88-491b-b95e-1d290521f605
+    title: Deliver zk-longcat-quiet-nav-float-guard and shared composable trigger filters on ordinary stock Umbriel and Zoomer
   - resource: opencode://ses_dc637a79fffenejM95D47UYx8a
     title: Implement default sticky columns in the current stock runner while keeping the workspace-switch contract for the redesign
   - resource: opencode://ses_deb909430ffe3W55mmiKsHkUOJ
@@ -128,11 +130,21 @@ write-permission gate in existing Feedback, without a cache or Episode refactor.
 It applies to both supported axes and leaves achieved sizes in place at shutdown
 in sticky mode; see the [runner contract](../../app/zk/src/runner/README.md#stock-feedback-composition).
 
-Sticky columns ship first on ordinary Umbriel stock; the independently selectable
-focused-float guard remains a separate ticket. The Episode follow-up
-(`zk-longcat-quiet-nav-episode-support`) covers niri and the evidence limit on
-conditional Umbriel, which cannot infer floating placement from an active ID
-missing from its supported-column snapshot. Episode behavior remains unchanged.
+Both quiet-navigation defaults now ship on ordinary stock Umbriel through the
+shared composable trigger/filter pipeline ([`trigger.rs`](../../app/zk/src/trigger.rs)),
+which also backs Zoomer (`zk-trigger-filters`) with independent `[zoom]` and
+`[longcat]` policies and optional `ignore_workspace_switch`:
+
+- **`zk-longcat-quiet-nav-sticky-columns`** and
+  **`zk-longcat-quiet-nav-float-guard`** are delivered on ordinary stock Umbriel
+  (`focus_sizing = "sticky-columns"`, `ignore_floating = true`,
+  `ignore_workspace_switch = false` by default), with explicit CLI/env/TOML
+  opt-outs, `hold_reason` diagnostics, held shutdown without restores, and
+  scripted/diff verification.
+- **`zk-longcat-quiet-nav-episode-support`** remains open for niri and the
+  evidence limit on conditional Umbriel Episode routes, which cannot infer
+  floating placement from an active ID missing from a supported-column snapshot.
+  Episode behavior remains unchanged.
 
 ## Research returns
 

@@ -59,6 +59,15 @@ reap_interval_secs = 300
 #                    floating/tabbed/maximized windows leave each column's font sizes intact.
 focus_sizing = "follow-focus"
 
+# Hold font sizes while a floating, scratchpad, or unknown-placement window is focused
+# (default: false). Independent of [longcat].ignore_floating.
+ignore_floating = false
+
+# Hold font sizes across workspace switches until focus moves within the destination
+# workspace, retaining zoomed terminals per workspace (default: false).
+# Independent of [longcat].ignore_workspace_switch.
+ignore_workspace_switch = false
+
 # Configure how font size changes when focus moves between windows
 # Only ONE zoom type may be configured (absolute, additive, or multiplicative)
 
@@ -112,6 +121,16 @@ step_size = 1.0
 # previous behavior (including neutral restores). Episode routes are unchanged.
 focus_sizing = "sticky-columns"
 
+# Pause automatic sizing and shutdown restores while a floating, scratchpad, or
+# unknown-placement window has focus (default: true). Observation, pending receipt
+# draining, and manual resize guidance remain active while held.
+ignore_floating = true
+
+# Hold sizing across workspace switches until focus moves within the destination
+# workspace (default: false). In follow-focus mode, scopes writes to the active
+# workspace, preserves other workspaces, and suppresses shutdown restores.
+ignore_workspace_switch = false
+
 # Positive finite relative weight for the active window (default: 0.7)
 active_height_proportion = 0.7
 
@@ -141,9 +160,13 @@ resize_debounce_ms = 500
 #   export ZK_VERBOSE="true"
 #   export ZK_SOCKET_TIMEOUT_SECS="10"
 #   export ZK_ZOOM__FOCUS_SIZING="sticky-columns"
+#   export ZK_ZOOM__IGNORE_FLOATING="true"
+#   export ZK_ZOOM__IGNORE_WORKSPACE_SWITCH="true"
 #   export ZK_ZOOM__ADDITIVE="8.0"
 #   export ZK_ZOOM__STEP_SIZE="2"
 #   export ZK_LONGCAT__FOCUS_SIZING="follow-focus"
+#   export ZK_LONGCAT__IGNORE_FLOATING="false"
+#   export ZK_LONGCAT__IGNORE_WORKSPACE_SWITCH="true"
 #   export ZK_LONGCAT__ACTIVE_HEIGHT_PROPORTION="0.6"
 #   export ZK_LONGCAT__OTHER_HEIGHT_PROPORTION="0.4"
 #   export ZK_LONGCAT__RESIZE_DEBOUNCE_MS="750"

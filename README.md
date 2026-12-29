@@ -6,7 +6,7 @@ resource: README.md
 status: maintained
 sources:
   - resource: agy://4cea8993-4c88-491b-b95e-1d290521f605
-    title: Add optional sticky-columns focus trigger for Zoomer, independent of Longcat focus_sizing
+    title: Add sticky-columns for Zoomer and shared composable trigger filters (ignore_floating, ignore_workspace_switch) for Zoomer and stock Longcat
   - resource: opencode://ses_dc637a79fffenejM95D47UYx8a
     title: Implement default sticky-column sizing on stock Umbriel without restructuring Longcat
   - resource: "opencode://ses_de8d5392fffeAq1N9nBVfnWGtH"
@@ -96,8 +96,24 @@ By default, Zoomer follows every focus change (`follow-focus`). Pass
 `[zoom] focus_sizing = "sticky-columns"` to trigger font changes only when
 moving between rows within the same tiled column. Startup, lateral column moves,
 workspace switches, and floating/tabbed/maximized windows leave each column's
-achieved font sizes untouched. This setting is independent of
-`[longcat] focus_sizing`.
+achieved font sizes untouched.
+
+Two independent trigger guards compose with either Zoomer policy (both default
+`false`, independent of `[longcat]`):
+
+- **Ignore floating** (`--zoom-ignore-floating` / `--zoom-no-ignore-floating`,
+  aliases `--ignore-floating` / `--no-ignore-floating` on `zk zoomer`,
+  `ZK_ZOOM__IGNORE_FLOATING`, `[zoom] ignore_floating`): holds current font
+  sizes while a floating, scratchpad, or unknown-placement window has focus
+  (including same-ID tile-to-float transitions). Returning to the same zoomed
+  window emits zero commands.
+- **Ignore workspace switch** (`--zoom-ignore-workspace-switch` /
+  `--zoom-no-ignore-workspace-switch`, aliases `--ignore-workspace-switch` /
+  `--no-ignore-workspace-switch` on `zk zoomer`,
+  `ZK_ZOOM__IGNORE_WORKSPACE_SWITCH`, `[zoom] ignore_workspace_switch`): holds
+  across workspace switches (and empty-workspace round-trips) until focus moves
+  within the destination workspace, keeping each workspace's zoomed terminal
+  intact.
 
 ```bash
 # Additive zoom: +6pt on focus, -6pt on blur
@@ -111,6 +127,9 @@ zk zoomer --zoom-multiplicative 1.5 --zoom-step-size 2
 
 # Umbriel: +3pt on row moves within a column, leaving other columns sticky
 zk zoomer --backend umbriel --zoom-focus-sizing sticky-columns --zoom-additive 3 --zoom-step-size 3
+
+# Follow-focus with floating and workspace-switch guards enabled
+zk zoomer --backend umbriel --ignore-floating --ignore-workspace-switch --zoom-additive 3 --zoom-step-size 3
 ```
 
 Backend selection defaults to niri. Use Ctrl-C/SIGINT for orderly restoration
@@ -129,6 +148,21 @@ workspace switches (including return), and shutdown leave achieved sizes in
 place. `--focus-sizing follow-focus` restores the previous behavior, including
 neutral sizing on blur/shutdown. The equivalent settings are
 `ZK_LONGCAT__FOCUS_SIZING=follow-focus` and `[longcat] focus_sizing = "follow-focus"`.
+Stock Umbriel (and `zk longcat diff`) also support two independent trigger
+guards, separate from `[zoom]`:
+
+- **Ignore floating** (`--ignore-floating` / `--no-ignore-floating`,
+  `ZK_LONGCAT__IGNORE_FLOATING`, `[longcat] ignore_floating`, default `true`):
+  pauses automatic sizing and shutdown restores while a floating, scratchpad, or
+  unknown-placement window has focus, while draining in-flight receipts and
+  accepting manual resize guidance.
+- **Ignore workspace switch** (`--ignore-workspace-switch` /
+  `--no-ignore-workspace-switch`, `ZK_LONGCAT__IGNORE_WORKSPACE_SWITCH`,
+  `[longcat] ignore_workspace_switch`, default `false`): holds across workspace
+  switches until focus moves within the destination workspace, scoping
+  `follow-focus` writes to the active workspace and leaving other workspaces and
+  shutdown sizes in place.
+
 Niri and explicitly selected conditional Umbriel keep immutable-baseline Episode
 semantics; conflicting changes suspend those routes rather than learning.
 

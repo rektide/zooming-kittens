@@ -8,7 +8,7 @@ generated: { at: 2026-10-15, by: 'model:zai-coding-plan/glm-5.3#high' }
 updated: { at: 2026-12-29, by: 'model:google/gemini-neon#xhigh' }
 sources:
   - resource: agy://4cea8993-4c88-491b-b95e-1d290521f605
-    title: Add optional sticky-columns focus trigger for Zoomer across niri and Umbriel, independent of Longcat focus_sizing
+    title: Add sticky-columns and shared composable trigger filters (ignore_floating, ignore_workspace_switch) for Zoomer across niri and Umbriel
   - resource: opencode://ses_e310ffa7fffeeG5JUHl4w0WCiE
     title: Implement Umbriel focus zoom, correct failed-focus blur, replace external-helper auth with target-bound key discovery and verify feature isolation
   - resource: file:///home/rektide/archive/kovidgoyal/kitty/kitty/child.py
@@ -123,39 +123,59 @@ no font send succeeded. The replacement is verified with synthetic proc fixtures
 and a fake Unix socket, including an empty `PATH` and invalid inherited key.
 Live retesting of this correction remains the parent's responsibility.
 
-### Focus acquisition and sticky-columns mode
+### Focus acquisition, sticky-columns, and trigger guards
 
-Zoomer's focus trigger policy is configured independently of Longcat's
-`[longcat].focus_sizing` via `[zoom].focus_sizing`, `ZK_ZOOM__FOCUS_SIZING`, or
-`--zoom-focus-sizing` (`--focus-sizing` alias on `zk zoomer`). The default is
-`follow-focus`, preserving blur/focus updates on every focus transition.
+Zoomer's focus bridge ([`focus.rs`](../app/zk/src/commands/zoomer/focus.rs))
+runs on the shared 3-stage trigger/filter pipeline
+([`trigger.rs`](../app/zk/src/trigger.rs)): freshness & scope gate, independent
+guards (`ignore_floating` and `ignore_workspace_switch`), and scope transition
+(`follow-focus` or `sticky-columns`). All three `[zoom]` settings are configured
+independently of `[longcat]` via TOML, `ZK_ZOOM__*` environment variables, or
+CLI flags (`--zoom-focus-sizing` / `--focus-sizing`, `--zoom-ignore-floating` /
+`--ignore-floating`, `--zoom-ignore-workspace-switch` /
+`--ignore-workspace-switch`, plus `--*-no-ignore-*` negations). Defaults remain
+`focus_sizing = "follow-focus"`, `ignore_floating = false`, and
+`ignore_workspace_switch = false`.
 
-In `sticky-columns` mode (supported on both niri and Umbriel), the focus bridge
-requires both `windows` and `workspaces` families to be current in the same
-epoch and tracks the focused window's reported tiled column (workspace, column
-position, and ordered members, excluding floating, tabbed, fullscreen,
-maximized, and minimized states):
-
-- Startup, lateral column moves, workspace switches (regardless of windows vs
-  workspaces arrival order), floating or unfocused windows, and column topology
-  changes only arm or disarm the cursor and emit zero font events.
-- Navigating between distinct rows within the same unchanged multi-window
-  column blurs any other zoomed terminal in that column (including across
-  mixed-app rows or after re-entering on another row) and focuses the new row
-  when it matches `app_id`, while leaving zoomed terminals in other columns and
-  workspaces untouched.
+- **`ignore_floating`:** while a floating, scratchpad, or unknown-placement
+  window has focus (including same-ID tile-to-float transitions or dangling
+  active keys), the reducer holds and emits zero blur/focus events. Returning to
+  the already-zoomed window emits zero events; moving to a different tiled
+  window blurs the prior zoomed terminal and zooms the new one.
+- **`ignore_workspace_switch`:** requires both `windows` and `workspaces`
+  families to be current in the same epoch. Switching workspaces (regardless of
+  windows-vs-workspaces arrival order) and empty-workspace round-trips hold and
+  emit zero events, retaining each workspace's zoomed terminal independently.
+  Moving focus within the destination workspace triggers scoped to that
+  workspace alone; combining `sticky-columns` with `ignore_workspace_switch`
+  arms the landing column during the hold so the first row move triggers
+  immediately.
+- **`sticky-columns`:** supported on both niri and Umbriel, requiring both
+  `windows` and `workspaces` families to be current in the same epoch and
+  tracking the focused window's reported tiled column (workspace, column
+  position, and ordered members, excluding floating, tabbed, fullscreen,
+  maximized, and minimized states):
+  - Startup, lateral column moves, workspace switches (regardless of windows vs
+    workspaces arrival order), floating or unfocused windows, and column
+    topology changes only arm or disarm the cursor and emit zero font events.
+  - Navigating between distinct rows within the same unchanged multi-window
+    column blurs any other zoomed terminal in that column (including across
+    mixed-app rows or after re-entering on another row) and focuses the new row
+    when it matches `app_id`, while leaving zoomed terminals in other columns
+    and workspaces untouched.
 - Orderly SIGINT shutdown still restores every acknowledged font offset across
-  all columns so restarting Zoomer cannot compound previous adjustments.
+  all columns and workspaces so restarting Zoomer cannot compound previous
+  adjustments.
 
 Acquisition binds the first current windows census (and current workspaces
-census in `sticky-columns` mode), not Umbriel's unseen epoch-0
-placeholder. Exactly the pristine initial Umbriel `EpochChanged` marker is
-permitted; later discontinuities, stale captures, epoch changes, lag and source
-closure stop control. Startup checks queued continuity evidence before using
-the latest capture, so a healthy reconnect cannot hide prior loss and synthesize
-focus. Native observation remains bounded (64 semantic updates by default),
-with a separate 32-slot transition queue; one slot holds one indivisible
-transition (blurs then optional focus).
+census whenever `sticky-columns` or `ignore_workspace_switch` is enabled), not
+Umbriel's unseen epoch-0 placeholder. Exactly the pristine initial Umbriel
+`EpochChanged` marker is permitted; later discontinuities, stale captures, epoch
+changes, lag and source closure stop control. Startup checks queued continuity
+evidence before using the latest capture, so a healthy reconnect cannot hide
+prior loss and synthesize focus. Native observation remains bounded (64 semantic
+updates by default), with a separate 32-slot transition queue; one slot holds
+one indivisible transition (blurs then optional focus).
 Overflow stops the zoomer rather than coalescing or blocking behind kitty I/O.
 
 ### Orderly shutdown is not desktop blur
