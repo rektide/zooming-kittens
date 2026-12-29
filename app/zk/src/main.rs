@@ -119,26 +119,58 @@ enum CliSubcommand {
         #[arg(short, long = "verbose", action = clap::ArgAction::Count, help = "Increase verbosity level (use -v, -vv, -vvv, -vvvv)")]
         verbose_count: u8,
 
-        #[arg(long, value_name = "SIZE", help = "Absolute font size to set on focus")]
+        #[arg(
+            long,
+            value_name = "SIZE",
+            allow_negative_numbers = true,
+            help = "Absolute font size for the selected window (defaults to kitty.conf baseline)"
+        )]
         zoom_absolute: Option<f64>,
 
         #[arg(
             long,
+            value_name = "SIZE",
+            allow_negative_numbers = true,
+            help = "Absolute font size for unselected windows (defaults to kitty.conf baseline)"
+        )]
+        zoom_absolute_unselected: Option<f64>,
+
+        #[arg(
+            long,
             value_name = "AMOUNT",
-            help = "Additive zoom amount (e.g., 6 for +6 on focus, -6 on blur)"
+            allow_negative_numbers = true,
+            help = "Additive zoom offset for the selected window (e.g., 6 for +6pt; defaults to 0)"
         )]
         zoom_additive: Option<f64>,
 
         #[arg(
             long,
+            value_name = "AMOUNT",
+            allow_negative_numbers = true,
+            help = "Additive zoom offset for unselected windows (e.g., -2 to shrink unfocused terminals; defaults to 0)"
+        )]
+        zoom_additive_unselected: Option<f64>,
+
+        #[arg(
+            long,
             value_name = "FACTOR",
-            help = "Multiplicative zoom factor (e.g., 1.5 for *1.5 on focus, /1.5 on blur)"
+            allow_negative_numbers = true,
+            help = "Multiplicative zoom factor for the selected window (e.g., 1.5; defaults to 1.0)"
         )]
         zoom_multiplicative: Option<f64>,
 
         #[arg(
             long,
+            value_name = "FACTOR",
+            allow_negative_numbers = true,
+            help = "Multiplicative zoom factor for unselected windows (e.g., 0.85; defaults to 1.0)"
+        )]
+        zoom_multiplicative_unselected: Option<f64>,
+
+        #[arg(
+            long,
             value_name = "N",
+            allow_negative_numbers = true,
             help = "Step size for zoom operations (default: 1)"
         )]
         zoom_step_size: Option<f64>,
@@ -244,30 +276,61 @@ struct Args {
     )]
     reap_interval: u64,
 
-    #[arg(long, value_name = "SIZE", help = "Absolute font size to set on focus")]
+    #[arg(
+        long,
+        value_name = "SIZE",
+        allow_negative_numbers = true,
+        help = "Absolute font size for the selected window (defaults to kitty.conf baseline)"
+    )]
     zoom_absolute: Option<f64>,
 
     #[arg(
         long,
+        value_name = "SIZE",
+        allow_negative_numbers = true,
+        help = "Absolute font size for unselected windows (defaults to kitty.conf baseline)"
+    )]
+    zoom_absolute_unselected: Option<f64>,
+
+    #[arg(
+        long,
         value_name = "AMOUNT",
-        help = "Additive zoom amount (e.g., 6 for +6 on focus, -6 on blur)"
+        allow_negative_numbers = true,
+        help = "Additive zoom offset for the selected window (e.g., 6 for +6pt; defaults to 0)"
     )]
     zoom_additive: Option<f64>,
 
     #[arg(
         long,
+        value_name = "AMOUNT",
+        allow_negative_numbers = true,
+        help = "Additive zoom offset for unselected windows (e.g., -2 to shrink unfocused terminals; defaults to 0)"
+    )]
+    zoom_additive_unselected: Option<f64>,
+
+    #[arg(
+        long,
         value_name = "FACTOR",
-        help = "Multiplicative zoom factor (e.g., 1.5 for *1.5 on focus, /1.5 on blur)"
+        allow_negative_numbers = true,
+        help = "Multiplicative zoom factor for the selected window (e.g., 1.5; defaults to 1.0)"
     )]
     zoom_multiplicative: Option<f64>,
 
     #[arg(
         long,
+        value_name = "FACTOR",
+        allow_negative_numbers = true,
+        help = "Multiplicative zoom factor for unselected windows (e.g., 0.85; defaults to 1.0)"
+    )]
+    zoom_multiplicative_unselected: Option<f64>,
+
+    #[arg(
+        long,
         value_name = "N",
-        default_value = "1",
+        allow_negative_numbers = true,
         help = "Step size for zoom operations (default: 1)"
     )]
-    zoom_step_size: f64,
+    zoom_step_size: Option<f64>,
 
     #[arg(
         long,
@@ -354,9 +417,12 @@ impl Args {
             ignore_floating: self.resolved_zoom_ignore_floating(),
             ignore_workspace_switch: self.resolved_zoom_ignore_workspace_switch(),
             absolute: self.zoom_absolute,
+            absolute_unselected: self.zoom_absolute_unselected,
             additive: self.zoom_additive,
+            additive_unselected: self.zoom_additive_unselected,
             multiplicative: self.zoom_multiplicative,
-            step_size: Some(self.zoom_step_size),
+            multiplicative_unselected: self.zoom_multiplicative_unselected,
+            step_size: self.zoom_step_size,
         }
     }
 }
@@ -429,8 +495,11 @@ async fn main() -> std::io::Result<()> {
         app_id: zoomer_app_id,
         verbose_count,
         zoom_absolute,
+        zoom_absolute_unselected,
         zoom_additive,
+        zoom_additive_unselected,
         zoom_multiplicative,
+        zoom_multiplicative_unselected,
         zoom_step_size,
         zoom_focus_sizing,
         zoom_ignore_floating,
@@ -448,10 +517,14 @@ async fn main() -> std::io::Result<()> {
                 zoom_no_ignore_workspace_switch,
             )
             .or(top_zoom_ignore_workspace_switch),
-            absolute: zoom_absolute,
-            additive: zoom_additive,
-            multiplicative: zoom_multiplicative,
-            step_size: zoom_step_size,
+            absolute: zoom_absolute.or(args.zoom_absolute),
+            absolute_unselected: zoom_absolute_unselected.or(args.zoom_absolute_unselected),
+            additive: zoom_additive.or(args.zoom_additive),
+            additive_unselected: zoom_additive_unselected.or(args.zoom_additive_unselected),
+            multiplicative: zoom_multiplicative.or(args.zoom_multiplicative),
+            multiplicative_unselected: zoom_multiplicative_unselected
+                .or(args.zoom_multiplicative_unselected),
+            step_size: zoom_step_size.or(args.zoom_step_size),
         };
         let config = Config::load(Some(&cli_args), Some(&zoom_args)).map_err(|error| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string())
@@ -478,10 +551,9 @@ async fn main() -> std::io::Result<()> {
 
     // Load config from file, env, and CLI args
     let zoom_args = args.to_zoom_args();
-    let config = Config::load(Some(&cli_args), Some(&zoom_args)).unwrap_or_else(|e| {
-        eprintln!("Config error: {}, using defaults", e);
-        Config::default()
-    });
+    let config = Config::load(Some(&cli_args), Some(&zoom_args)).map_err(|error| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string())
+    })?;
 
     let app_id = config.app_id.clone();
     let verbosity = config.verbosity;
@@ -674,5 +746,61 @@ mod cli_tests {
         // Invalid bool value is rejected.
         assert!(Args::try_parse_from(["zk", "zoomer", "--ignore-floating=bogus"]).is_err());
         assert!(Args::try_parse_from(["zk", "longcat", "--ignore-floating=bogus"]).is_err());
+    }
+
+    #[test]
+    fn unselected_zoom_flags_allow_negative_numbers_and_omit_default_step_size() {
+        let bare = Args::try_parse_from(["zk"]).unwrap();
+        assert_eq!(bare.zoom_step_size, None);
+        assert_eq!(bare.to_zoom_args().step_size, None);
+
+        let top_neg = Args::try_parse_from([
+            "zk",
+            "--zoom-additive",
+            "0",
+            "--zoom-additive-unselected",
+            "-2.5",
+        ])
+        .unwrap();
+        assert_eq!(top_neg.zoom_additive, Some(0.0));
+        assert_eq!(top_neg.zoom_additive_unselected, Some(-2.5));
+
+        let sub_neg = Args::try_parse_from([
+            "zk",
+            "zoomer",
+            "--zoom-additive",
+            "-1",
+            "--zoom-additive-unselected",
+            "-2",
+            "-vvvv",
+        ])
+        .unwrap();
+        assert!(matches!(
+            sub_neg.command,
+            Some(CliSubcommand::Zoomer {
+                zoom_additive: Some(-1.0),
+                zoom_additive_unselected: Some(-2.0),
+                verbose_count: 4,
+                ..
+            })
+        ));
+
+        let mult_and_abs = Args::try_parse_from([
+            "zk",
+            "zoomer",
+            "--zoom-multiplicative-unselected",
+            "0.85",
+            "--zoom-absolute-unselected",
+            "10",
+        ])
+        .unwrap();
+        assert!(matches!(
+            mult_and_abs.command,
+            Some(CliSubcommand::Zoomer {
+                zoom_multiplicative_unselected: Some(0.85),
+                zoom_absolute_unselected: Some(10.0),
+                ..
+            })
+        ));
     }
 }

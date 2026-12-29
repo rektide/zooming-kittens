@@ -73,21 +73,30 @@ pub async fn run_zoomer(
         if let Some(zoom_type) = config.zoom.active_type() {
             match zoom_type {
                 crate::config::ZoomType::Absolute => {
+                    let selected = config
+                        .zoom
+                        .absolute
+                        .map_or_else(|| String::from("baseline"), |v| v.to_string());
+                    let unselected = config
+                        .zoom
+                        .absolute_unselected
+                        .map_or_else(|| String::from("baseline"), |v| v.to_string());
                     eprintln!(
-                        "Zoom type: Absolute (target: {})",
-                        config.zoom.value().unwrap()
+                        "Zoom type: Absolute (selected: {selected}, unselected: {unselected})"
                     );
                 }
                 crate::config::ZoomType::Additive => {
+                    let selected = config.zoom.additive.unwrap_or(0.0);
+                    let unselected = config.zoom.additive_unselected.unwrap_or(0.0);
                     eprintln!(
-                        "Zoom type: Additive (amount: {})",
-                        config.zoom.value().unwrap()
+                        "Zoom type: Additive (selected: {selected}, unselected: {unselected})"
                     );
                 }
                 crate::config::ZoomType::Multiplicative => {
+                    let selected = config.zoom.multiplicative.unwrap_or(1.0);
+                    let unselected = config.zoom.multiplicative_unselected.unwrap_or(1.0);
                     eprintln!(
-                        "Zoom type: Multiplicative (factor: {})",
-                        config.zoom.value().unwrap()
+                        "Zoom type: Multiplicative (selected: {selected}, unselected: {unselected})"
                     );
                 }
             }
@@ -105,6 +114,7 @@ pub async fn run_zoomer(
     kitty_registry.start_reaper().await;
 
     let trigger_policy = config.zoom_trigger_policy();
+    let emit_unselected = config.zoom.has_non_neutral_unselected();
     let mut zoomer = KittyResizer::with_zoom_config(kitty_registry, config.zoom);
 
     // Each slot is one indivisible transition (blurs then optional focus). Never
@@ -129,7 +139,7 @@ pub async fn run_zoomer(
                     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut,
                         "zoomer restore deadline elapsed; font state may need manual correction"))?
             }
-            result = focus::feed(observer, &app_id, trigger_policy, sender) => result.map_err(Into::into),
+            result = focus::feed(observer, &app_id, trigger_policy, emit_unselected, sender) => result.map_err(Into::into),
             result = &mut processing => result,
         }
     }

@@ -198,9 +198,89 @@ pub struct CliZoomArgs {
     pub ignore_floating: Option<bool>,
     pub ignore_workspace_switch: Option<bool>,
     pub absolute: Option<f64>,
+    pub absolute_unselected: Option<f64>,
     pub additive: Option<f64>,
+    pub additive_unselected: Option<f64>,
     pub multiplicative: Option<f64>,
+    pub multiplicative_unselected: Option<f64>,
     pub step_size: Option<f64>,
+}
+
+#[cfg(feature = "kitty")]
+pub(crate) fn apply_cli_zoom_args(
+    target: &mut ZoomConfig,
+    cli: &CliZoomArgs,
+) -> Result<(), String> {
+    let has_absolute = cli.absolute.is_some() || cli.absolute_unselected.is_some();
+    let has_additive = cli.additive.is_some() || cli.additive_unselected.is_some();
+    let has_multiplicative =
+        cli.multiplicative.is_some() || cli.multiplicative_unselected.is_some();
+
+    let mut cli_modes = Vec::new();
+    if has_absolute {
+        cli_modes.push("absolute");
+    }
+    if has_additive {
+        cli_modes.push("additive");
+    }
+    if has_multiplicative {
+        cli_modes.push("multiplicative");
+    }
+    if cli_modes.len() > 1 {
+        return Err(format!(
+            "Multiple zoom types specified on CLI: {}. Only one zoom type may be set.",
+            cli_modes.join(", ")
+        ));
+    }
+
+    if let Some(focus_sizing) = cli.focus_sizing {
+        target.focus_sizing = focus_sizing.into();
+    }
+    if let Some(ignore_floating) = cli.ignore_floating {
+        target.ignore_floating = ignore_floating;
+    }
+    if let Some(ignore_workspace_switch) = cli.ignore_workspace_switch {
+        target.ignore_workspace_switch = ignore_workspace_switch;
+    }
+    if has_absolute {
+        target.additive = None;
+        target.additive_unselected = None;
+        target.multiplicative = None;
+        target.multiplicative_unselected = None;
+        if let Some(v) = cli.absolute {
+            target.absolute = Some(v);
+        }
+        if let Some(v) = cli.absolute_unselected {
+            target.absolute_unselected = Some(v);
+        }
+    } else if has_additive {
+        target.absolute = None;
+        target.absolute_unselected = None;
+        target.multiplicative = None;
+        target.multiplicative_unselected = None;
+        if let Some(v) = cli.additive {
+            target.additive = Some(v);
+        }
+        if let Some(v) = cli.additive_unselected {
+            target.additive_unselected = Some(v);
+        }
+    } else if has_multiplicative {
+        target.absolute = None;
+        target.absolute_unselected = None;
+        target.additive = None;
+        target.additive_unselected = None;
+        if let Some(v) = cli.multiplicative {
+            target.multiplicative = Some(v);
+        }
+        if let Some(v) = cli.multiplicative_unselected {
+            target.multiplicative_unselected = Some(v);
+        }
+    }
+    if let Some(step_size) = cli.step_size {
+        target.step_size = step_size;
+    }
+
+    target.validate()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -308,54 +388,24 @@ impl Config {
         }
 
         // Extract base config
-        let config: Config = figment.extract()?;
-        #[cfg(feature = "kitty")]
-        let mut config = config;
+        let mut config: Config = figment.extract()?;
+        if let Some(args) = args {
+            config.verbosity = args.verbosity;
+        }
         #[cfg(not(feature = "kitty"))]
         let _ = zoom_args;
 
-        // Validate zoom config from file
+        // Validate zoom config from file and environment
         #[cfg(feature = "kitty")]
         config
             .zoom
             .validate()
             .map_err(|e| format!("Invalid zoom configuration: {}", e))?;
 
-        // Apply CLI zoom args if provided (overrides config file)
+        // Apply CLI zoom args if provided (overrides config file and environment)
         #[cfg(feature = "kitty")]
         if let Some(zoom) = zoom_args {
-            if let Some(focus_sizing) = zoom.focus_sizing {
-                config.zoom.focus_sizing = focus_sizing.into();
-            }
-            if let Some(ignore_floating) = zoom.ignore_floating {
-                config.zoom.ignore_floating = ignore_floating;
-            }
-            if let Some(ignore_workspace_switch) = zoom.ignore_workspace_switch {
-                config.zoom.ignore_workspace_switch = ignore_workspace_switch;
-            }
-            if zoom.absolute.is_some() {
-                config.zoom.absolute = zoom.absolute;
-                config.zoom.additive = None;
-                config.zoom.multiplicative = None;
-            }
-            if zoom.additive.is_some() {
-                config.zoom.additive = zoom.additive;
-                config.zoom.absolute = None;
-                config.zoom.multiplicative = None;
-            }
-            if zoom.multiplicative.is_some() {
-                config.zoom.multiplicative = zoom.multiplicative;
-                config.zoom.absolute = None;
-                config.zoom.additive = None;
-            }
-            if let Some(step_size) = zoom.step_size {
-                config.zoom.step_size = step_size;
-            }
-
-            // Validate after CLI overrides
-            config
-                .zoom
-                .validate()
+            apply_cli_zoom_args(&mut config.zoom, zoom)
                 .map_err(|e| format!("Invalid zoom configuration: {}", e))?;
         }
 
@@ -552,5 +602,72 @@ mod tests {
                 ignore_workspace_switch: true,
             }
         );
+    }
+
+    #[test]
+    fn cli_zoom_overrides_preserve_same_mode_sibling_clear_other_modes_and_reject_mixing() {
+        // Switching modes via CLI clears BOTH selected and unselected fields of other modes.
+        let mut config: Config = Figment::new()
+            .merge(Toml::string(
+                "[zoom]\nadditive = 2.0\nadditive_unselected = -2.0\nstep_size = 2.5\n",
+            ))
+            .extract()
+            .unwrap();
+        apply_cli_zoom_args(
+            &mut config.zoom,
+            &CliZoomArgs {
+                multiplicative_unselected: Some(0.8),
+                ..CliZoomArgs::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(config.zoom.additive, None);
+        assert_eq!(config.zoom.additive_unselected, None);
+        assert_eq!(config.zoom.multiplicative, None);
+        assert_eq!(config.zoom.multiplicative_unselected, Some(0.8));
+        assert_eq!(config.zoom.step_size, 2.5);
+
+        // Overriding one side of the active mode preserves the sibling side from TOML/env.
+        let mut same_mode: Config = Figment::new()
+            .merge(Toml::string(
+                "[zoom]\nadditive = 2.0\nadditive_unselected = -2.0\n",
+            ))
+            .extract()
+            .unwrap();
+        apply_cli_zoom_args(
+            &mut same_mode.zoom,
+            &CliZoomArgs {
+                additive_unselected: Some(0.0),
+                ..CliZoomArgs::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(same_mode.zoom.additive, Some(2.0));
+        assert_eq!(same_mode.zoom.additive_unselected, Some(0.0));
+        assert!(!same_mode.zoom.has_non_neutral_unselected());
+
+        // Mixing modes on the CLI itself is rejected instead of silently overwriting.
+        let mut mixed = ZoomConfig::default();
+        let err = apply_cli_zoom_args(
+            &mut mixed,
+            &CliZoomArgs {
+                additive: Some(2.0),
+                multiplicative_unselected: Some(0.8),
+                ..CliZoomArgs::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("Multiple zoom types"), "{err}");
+
+        let err2 = apply_cli_zoom_args(
+            &mut ZoomConfig::default(),
+            &CliZoomArgs {
+                absolute_unselected: Some(10.0),
+                additive_unselected: Some(-2.0),
+                ..CliZoomArgs::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err2.contains("Multiple zoom types"), "{err2}");
     }
 }

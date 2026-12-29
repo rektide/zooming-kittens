@@ -2,11 +2,14 @@
 use crate::trigger::{
     DefaultColumnQualifier, TriggerDisposition, TriggerDomain, TriggerPolicy, TriggerReducer,
 };
-use std::{collections::BTreeMap, io};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+};
 use tokio::sync::mpsc;
 use zk_desktop::{
     Backend, Continuity, DesktopCapture, DesktopUpdate, Epoch, LossReason, NativeId, Observer,
-    WindowKey, WindowView, WorkspaceKey,
+    Placement, WindowKey, WindowView, WorkspaceKey,
 };
 use zk_zoomer::{FocusEvent, FocusTarget};
 
@@ -19,17 +22,22 @@ struct ZoomedWindow {
 }
 
 struct FocusProjection {
+    policy: TriggerPolicy,
     reducer: TriggerReducer,
+    emit_unselected: bool,
     /// Windows this run has emitted `Focus` for without a subsequent `Blur`,
     /// preserving the original `FocusTarget` for blur and the last observed
     /// workspace for workspace-scoped blur pruning.
     zoomed: BTreeMap<WindowKey, ZoomedWindow>,
+    /// Live windows already notified as unselected so repeated follow-focus
+    /// transitions do not re-sweep background windows on every focus move.
+    unselected_notified: BTreeSet<WindowKey>,
 }
 
 #[cfg(test)]
 impl Default for FocusProjection {
     fn default() -> Self {
-        Self::new(TriggerPolicy::zoomer_default())
+        Self::new(TriggerPolicy::zoomer_default(), false)
     }
 }
 
@@ -43,11 +51,19 @@ fn focus_target(window: &WindowView) -> FocusTarget {
     }
 }
 
+fn in_scope_for_sweep(window: &WindowView, policy: TriggerPolicy, app_id: &str) -> bool {
+    window.app_id.as_deref() == Some(app_id)
+        && (!policy.ignore_floating || window.placement == Placement::Tiled)
+}
+
 impl FocusProjection {
-    fn new(policy: TriggerPolicy) -> Self {
+    fn new(policy: TriggerPolicy, emit_unselected: bool) -> Self {
         Self {
+            policy,
             reducer: TriggerReducer::new(policy),
+            emit_unselected,
             zoomed: BTreeMap::new(),
+            unselected_notified: BTreeSet::new(),
         }
     }
 
@@ -71,64 +87,202 @@ impl FocusProjection {
             .and_then(|key| capture.windows.get(key))
             .filter(|window| window.app_id.as_deref() == Some(app_id));
         let focused_target = focused_window.map(focus_target);
-
-        let to_blur: Vec<WindowKey> = match &event.domain {
-            TriggerDomain::Global => self
-                .zoomed
-                .keys()
-                .filter(|key| Some(*key) != event.active.as_ref())
-                .cloned()
-                .collect(),
-            TriggerDomain::Workspace(ws) => {
-                self.zoomed
-                    .retain(|key, _| capture.windows.contains_key(key));
-                self.zoomed
-                    .iter()
-                    .filter(|(key, entry)| {
-                        Some(*key) != event.active.as_ref()
-                            && capture
-                                .windows
-                                .get(*key)
-                                .and_then(|w| w.workspace.as_ref())
-                                .or(entry.workspace.as_ref())
-                                == Some(ws)
-                    })
-                    .map(|(key, _)| key.clone())
-                    .collect()
-            }
-            TriggerDomain::Column(col) => {
-                self.zoomed
-                    .retain(|key, _| capture.windows.contains_key(key));
-                col.members
-                    .iter()
-                    .filter(|member| {
-                        Some(*member) != event.active.as_ref() && self.zoomed.contains_key(*member)
-                    })
-                    .cloned()
-                    .collect()
-            }
-        };
-
         let mut events = Vec::new();
-        for key in to_blur {
-            if let Some(entry) = self.zoomed.remove(&key) {
-                if focused_target
-                    .as_ref()
-                    .is_some_and(|next| next.pid.is_some() && next.pid == entry.target.pid)
-                {
-                    continue;
+
+        if !self.emit_unselected {
+            let to_blur: Vec<WindowKey> = match &event.domain {
+                TriggerDomain::Global => self
+                    .zoomed
+                    .keys()
+                    .filter(|key| Some(*key) != event.active.as_ref())
+                    .cloned()
+                    .collect(),
+                TriggerDomain::Workspace(ws) => {
+                    self.zoomed
+                        .retain(|key, _| capture.windows.contains_key(key));
+                    self.zoomed
+                        .iter()
+                        .filter(|(key, entry)| {
+                            Some(*key) != event.active.as_ref()
+                                && capture
+                                    .windows
+                                    .get(*key)
+                                    .and_then(|w| w.workspace.as_ref())
+                                    .or(entry.workspace.as_ref())
+                                    == Some(ws)
+                        })
+                        .map(|(key, _)| key.clone())
+                        .collect()
                 }
-                events.push(FocusEvent::Blur {
-                    window: entry.target,
-                });
+                TriggerDomain::Column(col) => {
+                    self.zoomed
+                        .retain(|key, _| capture.windows.contains_key(key));
+                    col.members
+                        .iter()
+                        .filter(|member| {
+                            Some(*member) != event.active.as_ref()
+                                && self.zoomed.contains_key(*member)
+                        })
+                        .cloned()
+                        .collect()
+                }
+            };
+
+            for key in to_blur {
+                if let Some(entry) = self.zoomed.remove(&key) {
+                    if focused_target
+                        .as_ref()
+                        .is_some_and(|next| next.pid.is_some() && next.pid == entry.target.pid)
+                    {
+                        continue;
+                    }
+                    events.push(FocusEvent::Blur {
+                        window: entry.target,
+                    });
+                }
+            }
+        } else {
+            let mut seen_blur_keys = BTreeSet::new();
+            let mut seen_blur_pids = BTreeSet::new();
+            let focused_pid = focused_target.as_ref().and_then(|t| t.pid);
+            let mut push_blur =
+                |key: WindowKey,
+                 target: FocusTarget,
+                 record_notified: bool,
+                 unselected_notified: &mut BTreeSet<WindowKey>| {
+                    if !seen_blur_keys.insert(key.clone()) {
+                        return;
+                    }
+                    if focused_pid.is_some() && target.pid == focused_pid {
+                        return;
+                    }
+                    if record_notified {
+                        unselected_notified.insert(key);
+                    }
+                    if let Some(pid) = target.pid
+                        && !seen_blur_pids.insert(pid)
+                    {
+                        return;
+                    }
+                    events.push(FocusEvent::Blur { window: target });
+                };
+
+            match &event.domain {
+                TriggerDomain::Column(col) => {
+                    self.zoomed
+                        .retain(|key, _| capture.windows.contains_key(key));
+                    self.unselected_notified
+                        .retain(|key| capture.windows.contains_key(key));
+                    for member in &col.members {
+                        if Some(member) == event.active.as_ref() {
+                            continue;
+                        }
+                        if let Some(entry) = self.zoomed.remove(member) {
+                            push_blur(
+                                member.clone(),
+                                entry.target,
+                                true,
+                                &mut self.unselected_notified,
+                            );
+                        } else if let Some(window) = capture.windows.get(member)
+                            && in_scope_for_sweep(window, self.policy, app_id)
+                        {
+                            push_blur(
+                                member.clone(),
+                                focus_target(window),
+                                true,
+                                &mut self.unselected_notified,
+                            );
+                        }
+                    }
+                }
+                TriggerDomain::Workspace(ws) => {
+                    self.zoomed
+                        .retain(|key, _| capture.windows.contains_key(key));
+                    self.unselected_notified
+                        .retain(|key| capture.windows.contains_key(key));
+                    let zoomed_on_ws: Vec<WindowKey> = self
+                        .zoomed
+                        .iter()
+                        .filter(|(key, entry)| {
+                            Some(*key) != event.active.as_ref()
+                                && capture
+                                    .windows
+                                    .get(*key)
+                                    .and_then(|w| w.workspace.as_ref())
+                                    .or(entry.workspace.as_ref())
+                                    == Some(ws)
+                        })
+                        .map(|(key, _)| key.clone())
+                        .collect();
+                    for key in zoomed_on_ws {
+                        if let Some(entry) = self.zoomed.remove(&key) {
+                            push_blur(key, entry.target, true, &mut self.unselected_notified);
+                        }
+                    }
+                    for (key, window) in &capture.windows {
+                        if Some(key) != event.active.as_ref()
+                            && window.workspace.as_ref() == Some(ws)
+                            && !self.unselected_notified.contains(key)
+                            && in_scope_for_sweep(window, self.policy, app_id)
+                        {
+                            push_blur(
+                                key.clone(),
+                                focus_target(window),
+                                true,
+                                &mut self.unselected_notified,
+                            );
+                        }
+                    }
+                }
+                TriggerDomain::Global => {
+                    let zoomed_keys: Vec<WindowKey> = self
+                        .zoomed
+                        .keys()
+                        .filter(|key| Some(*key) != event.active.as_ref())
+                        .cloned()
+                        .collect();
+                    for key in zoomed_keys {
+                        if let Some(entry) = self.zoomed.remove(&key) {
+                            let is_live = capture.windows.contains_key(&key);
+                            push_blur(key, entry.target, is_live, &mut self.unselected_notified);
+                        }
+                    }
+                    for (key, window) in &capture.windows {
+                        if Some(key) != event.active.as_ref()
+                            && !self.unselected_notified.contains(key)
+                            && in_scope_for_sweep(window, self.policy, app_id)
+                        {
+                            push_blur(
+                                key.clone(),
+                                focus_target(window),
+                                true,
+                                &mut self.unselected_notified,
+                            );
+                        }
+                    }
+                    self.unselected_notified
+                        .retain(|key| capture.windows.contains_key(key));
+                }
             }
         }
 
         if let (Some(window), Some(target)) = (focused_window, focused_target) {
             let focused_key = window.key.clone();
             let workspace = window.workspace.clone();
+            let clear_unselected_for_focus =
+                |unselected_notified: &mut BTreeSet<WindowKey>, focused_pid: Option<i32>| {
+                    unselected_notified.remove(&focused_key);
+                    if let Some(pid) = focused_pid {
+                        unselected_notified
+                            .retain(|k| capture.windows.get(k).and_then(|w| w.pid) != Some(pid));
+                    }
+                };
             match &event.domain {
                 TriggerDomain::Column(_) => {
+                    if self.emit_unselected {
+                        clear_unselected_for_focus(&mut self.unselected_notified, target.pid);
+                    }
                     // Always emit Focus on a qualifying column transition so a failed/partial
                     // earlier zoom can retry; ZoomResizer is idempotent when already zoomed.
                     let emit_target = if let Some(existing) = self.zoomed.get_mut(&focused_key) {
@@ -156,6 +310,9 @@ impl FocusProjection {
                             existing.workspace = workspace;
                         }
                     } else {
+                        if self.emit_unselected {
+                            clear_unselected_for_focus(&mut self.unselected_notified, target.pid);
+                        }
                         self.zoomed.insert(
                             focused_key,
                             ZoomedWindow {
@@ -186,9 +343,10 @@ pub(super) async fn feed(
     mut observer: Observer,
     app_id: &str,
     policy: TriggerPolicy,
+    emit_unselected: bool,
     sender: mpsc::Sender<Vec<FocusEvent>>,
 ) -> io::Result<()> {
-    let mut projection = FocusProjection::new(policy);
+    let mut projection = FocusProjection::new(policy, emit_unselected);
     let initial = observer.current();
     let mut version = initial.version;
     let mut initial_epoch_seen = false;
@@ -428,6 +586,7 @@ mod tests {
                 observer,
                 "kitty",
                 TriggerPolicy::zoomer_default(),
+                false,
                 sender,
             ));
             if !queued {
@@ -486,9 +645,15 @@ mod tests {
         ));
         let (sender, mut receiver) = mpsc::channel(QUEUE_CAPACITY);
         assert!(
-            feed(observer, "kitty", TriggerPolicy::zoomer_default(), sender)
-                .await
-                .is_err()
+            feed(
+                observer,
+                "kitty",
+                TriggerPolicy::zoomer_default(),
+                false,
+                sender,
+            )
+            .await
+            .is_err()
         );
         assert!(receiver.recv().await.is_none());
     }
@@ -642,21 +807,33 @@ mod tests {
         }
         let (sender, _receiver) = mpsc::channel(QUEUE_CAPACITY);
         assert!(
-            feed(observer, "kitty", TriggerPolicy::zoomer_default(), sender)
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("Lagged")
+            feed(
+                observer,
+                "kitty",
+                TriggerPolicy::zoomer_default(),
+                false,
+                sender,
+            )
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Lagged")
         );
         let (publisher, observer) = Publisher::new(initial, 1);
         drop(publisher);
         let (sender, _receiver) = mpsc::channel(QUEUE_CAPACITY);
         assert!(
-            feed(observer, "kitty", TriggerPolicy::zoomer_default(), sender)
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("Closed")
+            feed(
+                observer,
+                "kitty",
+                TriggerPolicy::zoomer_default(),
+                false,
+                sender,
+            )
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Closed")
         );
     }
 
@@ -681,6 +858,7 @@ mod tests {
             observer,
             "kitty",
             TriggerPolicy::zoomer_default(),
+            false,
             sender,
         ));
         assert_eq!(
@@ -701,6 +879,7 @@ mod tests {
             observer,
             "kitty",
             TriggerPolicy::zoomer_default(),
+            false,
             sender,
         ));
         assert_eq!(
@@ -895,7 +1074,7 @@ mod tests {
             },
         ];
         for backend in [Backend::Niri, Backend::Umbriel] {
-            let mut reducer = FocusProjection::new(sticky_policy());
+            let mut reducer = FocusProjection::new(sticky_policy(), false);
             // Startup on A1: arm only, zero events.
             assert!(
                 reducer
@@ -1015,7 +1194,7 @@ mod tests {
                 windows: &[(4, "browser", 104), (5, "kitty", 105)],
             },
         ];
-        let mut reducer = FocusProjection::new(sticky_policy());
+        let mut reducer = FocusProjection::new(sticky_policy(), false);
         // Start on kitty1, jump to kitty3 in same column -> Focus(kitty3).
         assert!(
             reducer
@@ -1107,7 +1286,7 @@ mod tests {
             column: 0,
             windows: &[(1, "kitty", 101), (2, "kitty", 102)],
         }];
-        let mut reducer = FocusProjection::new(sticky_policy());
+        let mut reducer = FocusProjection::new(sticky_policy(), false);
         let with_float = |active: Option<u64>, focus_float: bool| {
             let mut c = tiled_capture(Backend::Umbriel, 1, active, &base_layout);
             let float_key = WindowKey {
@@ -1224,7 +1403,7 @@ mod tests {
             column: 0,
             windows: &[(1, "kitty", 100), (2, "kitty", 100), (3, "kitty", 200)],
         }];
-        let mut reducer = FocusProjection::new(sticky_policy());
+        let mut reducer = FocusProjection::new(sticky_policy(), false);
         assert!(
             reducer
                 .apply(&tiled_capture(Backend::Niri, 1, Some(3), &layout), "kitty")
@@ -1271,7 +1450,7 @@ mod tests {
             column: 0,
             windows: &[(1, "kitty", 101), (2, "kitty", 102)],
         }];
-        let mut reducer = FocusProjection::new(sticky_policy());
+        let mut reducer = FocusProjection::new(sticky_policy(), false);
         let mut windows_only = tiled_capture(Backend::Umbriel, 1, Some(1), &layout);
         windows_only.workspaces_status = FamilyStatus::default();
         assert!(reducer.apply(&windows_only, "kitty").unwrap().is_empty());
@@ -1330,7 +1509,7 @@ mod tests {
                 windows: &[(3, "kitty", 103), (4, "kitty", 104)],
             },
         ];
-        let mut projection = FocusProjection::new(sticky_policy());
+        let mut projection = FocusProjection::new(sticky_policy(), false);
         let mut events = Vec::new();
         for active in [1, 2, 3, 4, 1, 2] {
             events.extend(
@@ -1498,11 +1677,14 @@ mod tests {
             },
         ];
         for backend in [Backend::Niri, Backend::Umbriel] {
-            let mut projection = FocusProjection::new(TriggerPolicy {
-                focus_sizing: FocusSizing::FollowFocus,
-                ignore_floating: true,
-                ignore_workspace_switch: false,
-            });
+            let mut projection = FocusProjection::new(
+                TriggerPolicy {
+                    focus_sizing: FocusSizing::FollowFocus,
+                    ignore_floating: true,
+                    ignore_workspace_switch: false,
+                },
+                false,
+            );
 
             // Startup on tiled A1 zooms A1.
             assert_eq!(
@@ -1670,11 +1852,14 @@ mod tests {
             },
         ];
 
-        let mut projection = FocusProjection::new(TriggerPolicy {
-            focus_sizing: FocusSizing::FollowFocus,
-            ignore_floating: false,
-            ignore_workspace_switch: true,
-        });
+        let mut projection = FocusProjection::new(
+            TriggerPolicy {
+                focus_sizing: FocusSizing::FollowFocus,
+                ignore_floating: false,
+                ignore_workspace_switch: true,
+            },
+            false,
+        );
         let mut all_events = Vec::new();
         let make = |focused_ws: u64, active: Option<u64>| {
             let mut c = tiled_capture(Backend::Umbriel, focused_ws, active, &layout);
@@ -1869,11 +2054,14 @@ mod tests {
                 windows: &[(4, "kitty", 104)],
             },
         ];
-        let mut projection = FocusProjection::new(TriggerPolicy {
-            focus_sizing: FocusSizing::FollowFocus,
-            ignore_floating: true,
-            ignore_workspace_switch: true,
-        });
+        let mut projection = FocusProjection::new(
+            TriggerPolicy {
+                focus_sizing: FocusSizing::FollowFocus,
+                ignore_floating: true,
+                ignore_workspace_switch: true,
+            },
+            false,
+        );
 
         let make = |focused_ws: u64, active: Option<u64>, float_on: Option<(u64, u64)>| {
             let mut c = tiled_capture(Backend::Umbriel, focused_ws, active, &layout);
@@ -2003,11 +2191,14 @@ mod tests {
                 windows: &[(5, "kitty", 105), (6, "kitty", 106)],
             },
         ];
-        let mut projection = FocusProjection::new(TriggerPolicy {
-            focus_sizing: FocusSizing::StickyColumns,
-            ignore_floating: false,
-            ignore_workspace_switch: true,
-        });
+        let mut projection = FocusProjection::new(
+            TriggerPolicy {
+                focus_sizing: FocusSizing::StickyColumns,
+                ignore_floating: false,
+                ignore_workspace_switch: true,
+            },
+            false,
+        );
 
         // Startup on ws1(A1): arms col A.
         assert!(
@@ -2091,6 +2282,561 @@ mod tests {
             vec![FocusEvent::Focus {
                 window: sticky_target(Backend::Umbriel, 4, 104)
             }]
+        );
+    }
+
+    #[tokio::test]
+    async fn sticky_columns_unselected_shrink_sweeps_active_column_and_restores_on_shutdown() {
+        use futures::StreamExt;
+        use std::sync::Mutex;
+        use zk_kitty::{ZoomingResult, conf_parser::set_baseline_font_size};
+        use zk_zoomer::{
+            FontAdjustment, FontOp, FontPort, ZoomConfig, ZoomFocusSizing, ZoomResizer,
+        };
+
+        struct RecordingPort(Mutex<Vec<(i32, FontAdjustment)>>);
+        impl FontPort for &RecordingPort {
+            async fn adjust_font(
+                &self,
+                pid: i32,
+                adjustment: FontAdjustment,
+            ) -> Result<ZoomingResult, Box<dyn std::error::Error + Send + Sync>> {
+                self.0.lock().unwrap().push((pid, adjustment));
+                Ok(ZoomingResult::Success {
+                    pid,
+                    font_adjustment: String::new(),
+                })
+            }
+        }
+
+        let layout = [
+            ColumnSpec {
+                workspace: 1,
+                column: 0,
+                windows: &[(1, "kitty", 101), (2, "kitty", 102), (3, "kitty", 103)],
+            },
+            ColumnSpec {
+                workspace: 1,
+                column: 1,
+                windows: &[(4, "kitty", 104), (5, "kitty", 105)],
+            },
+            ColumnSpec {
+                workspace: 1,
+                column: 2,
+                windows: &[(6, "kitty", 106)],
+            },
+        ];
+
+        for backend in [Backend::Niri, Backend::Umbriel] {
+            let mut projection = FocusProjection::new(sticky_policy(), true);
+            let mut all_events = Vec::new();
+
+            // Startup on A1: zero events.
+            assert!(
+                projection
+                    .apply(&tiled_capture(backend, 1, Some(1), &layout), "kitty")
+                    .unwrap()
+                    .is_empty()
+            );
+
+            // Row move A1 -> A2: blurs A1 AND untouched A3 before Focus(A2).
+            let e = projection
+                .apply(&tiled_capture(backend, 1, Some(2), &layout), "kitty")
+                .unwrap();
+            assert_eq!(
+                e,
+                vec![
+                    FocusEvent::Blur {
+                        window: sticky_target(backend, 1, 101)
+                    },
+                    FocusEvent::Blur {
+                        window: sticky_target(backend, 3, 103)
+                    },
+                    FocusEvent::Focus {
+                        window: sticky_target(backend, 2, 102)
+                    },
+                ]
+            );
+            all_events.extend(e);
+
+            // Lateral move A2 -> B1: silent.
+            assert!(
+                projection
+                    .apply(&tiled_capture(backend, 1, Some(4), &layout), "kitty")
+                    .unwrap()
+                    .is_empty()
+            );
+
+            // Row move B1 -> B2: blurs B1 only; col A stays untouched.
+            let e = projection
+                .apply(&tiled_capture(backend, 1, Some(5), &layout), "kitty")
+                .unwrap();
+            assert_eq!(
+                e,
+                vec![
+                    FocusEvent::Blur {
+                        window: sticky_target(backend, 4, 104)
+                    },
+                    FocusEvent::Focus {
+                        window: sticky_target(backend, 5, 105)
+                    },
+                ]
+            );
+            all_events.extend(e);
+
+            // Lateral move B2 -> single-window column C1: silent and C1 untouched.
+            assert!(
+                projection
+                    .apply(&tiled_capture(backend, 1, Some(6), &layout), "kitty")
+                    .unwrap()
+                    .is_empty()
+            );
+
+            // Run through ZoomResizer with selected = 0.0, unselected = -2.0, step_size = 2.0.
+            set_baseline_font_size(12.0);
+            let port = RecordingPort(Mutex::new(Vec::new()));
+            let mut resizer = ZoomResizer::with_zoom_config(
+                &port,
+                ZoomConfig {
+                    focus_sizing: ZoomFocusSizing::StickyColumns,
+                    additive: Some(0.0),
+                    additive_unselected: Some(-2.0),
+                    step_size: 2.0,
+                    ..ZoomConfig::default()
+                },
+            );
+            let (stop, stopped) = tokio::sync::oneshot::channel();
+            let mut stop = Some(stop);
+            let stream =
+                futures::stream::iter(all_events).chain(futures::stream::poll_fn(move |_| {
+                    if let Some(stop) = stop.take() {
+                        let _ = stop.send(());
+                    }
+                    std::task::Poll::Pending
+                }));
+            resizer
+                .process_events_until(stream, async {
+                    let _ = stopped.await;
+                })
+                .await
+                .unwrap();
+
+            // A1 (101), A3 (103), and B1 (104) shrink by -2 (zero commands for A2/B2/C1);
+            // SIGINT restores +2 to all three shrunk windows.
+            assert_eq!(
+                *port.0.lock().unwrap(),
+                vec![
+                    (
+                        101,
+                        FontAdjustment {
+                            op: FontOp::Sub,
+                            amount: 2.0
+                        }
+                    ),
+                    (
+                        103,
+                        FontAdjustment {
+                            op: FontOp::Sub,
+                            amount: 2.0
+                        }
+                    ),
+                    (
+                        104,
+                        FontAdjustment {
+                            op: FontOp::Sub,
+                            amount: 2.0
+                        }
+                    ),
+                    (
+                        101,
+                        FontAdjustment {
+                            op: FontOp::Add,
+                            amount: 2.0
+                        }
+                    ),
+                    (
+                        103,
+                        FontAdjustment {
+                            op: FontOp::Add,
+                            amount: 2.0
+                        }
+                    ),
+                    (
+                        104,
+                        FontAdjustment {
+                            op: FontOp::Add,
+                            amount: 2.0
+                        }
+                    ),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn sticky_columns_unselected_mixed_app_and_shared_pid_dedup() {
+        // Mixed-app column: moving kitty1 -> browser blurs BOTH kitty1 and untouched kitty3.
+        let mixed_layout = [ColumnSpec {
+            workspace: 1,
+            column: 0,
+            windows: &[(1, "kitty", 101), (2, "browser", 102), (3, "kitty", 103)],
+        }];
+        let mut mixed = FocusProjection::new(sticky_policy(), true);
+        assert!(
+            mixed
+                .apply(
+                    &tiled_capture(Backend::Umbriel, 1, Some(1), &mixed_layout),
+                    "kitty"
+                )
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            mixed
+                .apply(
+                    &tiled_capture(Backend::Umbriel, 1, Some(2), &mixed_layout),
+                    "kitty"
+                )
+                .unwrap(),
+            vec![
+                FocusEvent::Blur {
+                    window: sticky_target(Backend::Umbriel, 1, 101)
+                },
+                FocusEvent::Blur {
+                    window: sticky_target(Backend::Umbriel, 3, 103)
+                },
+            ]
+        );
+
+        // Shared-PID siblings: skip blur for focused PID and deduplicate duplicate blur PIDs.
+        let shared_layout = [ColumnSpec {
+            workspace: 1,
+            column: 0,
+            windows: &[
+                (1, "kitty", 100),
+                (2, "kitty", 100),
+                (3, "kitty", 200),
+                (4, "kitty", 200),
+            ],
+        }];
+        let mut shared = FocusProjection::new(sticky_policy(), true);
+        assert!(
+            shared
+                .apply(
+                    &tiled_capture(Backend::Niri, 1, Some(1), &shared_layout),
+                    "kitty"
+                )
+                .unwrap()
+                .is_empty()
+        );
+        // Move W1 (pid 100) -> W2 (pid 100): never blur pid 100, blur pid 200 ONCE.
+        assert_eq!(
+            shared
+                .apply(
+                    &tiled_capture(Backend::Niri, 1, Some(2), &shared_layout),
+                    "kitty"
+                )
+                .unwrap(),
+            vec![
+                FocusEvent::Blur {
+                    window: sticky_target(Backend::Niri, 3, 200)
+                },
+                FocusEvent::Focus {
+                    window: sticky_target(Backend::Niri, 2, 100)
+                },
+            ]
+        );
+        // Move W2 (pid 100) -> W3 (pid 200): blur pid 100 ONCE, never blur pid 200.
+        assert_eq!(
+            shared
+                .apply(
+                    &tiled_capture(Backend::Niri, 1, Some(3), &shared_layout),
+                    "kitty"
+                )
+                .unwrap(),
+            vec![
+                FocusEvent::Blur {
+                    window: sticky_target(Backend::Niri, 1, 100)
+                },
+                FocusEvent::Focus {
+                    window: sticky_target(Backend::Niri, 3, 200)
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn follow_focus_unselected_sweeps_once_and_respects_guards_and_shared_pids() {
+        let layout = [
+            ColumnSpec {
+                workspace: 1,
+                column: 0,
+                windows: &[(1, "kitty", 101), (2, "kitty", 102), (3, "kitty", 103)],
+            },
+            ColumnSpec {
+                workspace: 1,
+                column: 1,
+                windows: &[(4, "browser", 104)],
+            },
+        ];
+
+        // Global follow-focus + ignore_floating:
+        // - Startup sweeps unselected tiled kitties once and skips background floating kitties.
+        // - Transitions blur only outgoing + brand-new windows without re-sweeping already-notified ones.
+        // - Returning from a held float to the same zoomed window emits zero events.
+        let mut global = FocusProjection::new(
+            TriggerPolicy {
+                focus_sizing: FocusSizing::FollowFocus,
+                ignore_floating: true,
+                ignore_workspace_switch: false,
+            },
+            true,
+        );
+        let make_with_bg_float = |active: Option<u64>, float_active: bool, extra_tiled: bool| {
+            let mut c = tiled_capture(Backend::Umbriel, 1, active, &layout);
+            insert_extra_window(
+                &mut c,
+                90,
+                Some(1),
+                Placement::Floating,
+                "kitty",
+                900,
+                float_active,
+            );
+            if extra_tiled {
+                insert_extra_window(&mut c, 5, Some(1), Placement::Tiled, "kitty", 105, false);
+            }
+            c
+        };
+
+        // Startup on W1: blurs W2 and W3 (skips background float 90 and browser 4), focuses W1.
+        assert_eq!(
+            global
+                .apply(&make_with_bg_float(Some(1), false, false), "kitty")
+                .unwrap(),
+            vec![
+                FocusEvent::Blur {
+                    window: sticky_target(Backend::Umbriel, 2, 102)
+                },
+                FocusEvent::Blur {
+                    window: sticky_target(Backend::Umbriel, 3, 103)
+                },
+                FocusEvent::Focus {
+                    window: sticky_target(Backend::Umbriel, 1, 101)
+                },
+            ]
+        );
+
+        // Move W1 -> W2: blurs ONLY W1 (not already-notified W3!), focuses W2 (restoring it).
+        assert_eq!(
+            global
+                .apply(&make_with_bg_float(Some(2), false, false), "kitty")
+                .unwrap(),
+            vec![
+                FocusEvent::Blur {
+                    window: sticky_target(Backend::Umbriel, 1, 101)
+                },
+                FocusEvent::Focus {
+                    window: sticky_target(Backend::Umbriel, 2, 102)
+                },
+            ]
+        );
+
+        // Focus background float -> held; return to W2 -> already zoomed, zero events!
+        assert!(
+            global
+                .apply(&make_with_bg_float(None, true, false), "kitty")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            global
+                .apply(&make_with_bg_float(Some(2), false, false), "kitty")
+                .unwrap()
+                .is_empty()
+        );
+
+        // New tiled kitty W5 appears while moving W2 -> W4 (browser): blurs outgoing W2 and new W5 only.
+        assert_eq!(
+            global
+                .apply(&make_with_bg_float(Some(4), false, true), "kitty")
+                .unwrap(),
+            vec![
+                FocusEvent::Blur {
+                    window: sticky_target(Backend::Umbriel, 2, 102)
+                },
+                FocusEvent::Blur {
+                    window: sticky_target(Backend::Umbriel, 5, 105)
+                },
+            ]
+        );
+
+        // Move browser W4 -> previously shrunk W3: restores W3 only.
+        assert_eq!(
+            global
+                .apply(&make_with_bg_float(Some(3), false, true), "kitty")
+                .unwrap(),
+            vec![FocusEvent::Focus {
+                window: sticky_target(Backend::Umbriel, 3, 103)
+            }]
+        );
+
+        // Workspace-scoped follow-focus (ignore_workspace_switch = true):
+        // sweeps ONLY the active workspace, leaving other workspaces untouched.
+        let ws_layout = [
+            ColumnSpec {
+                workspace: 1,
+                column: 0,
+                windows: &[(1, "kitty", 101), (2, "kitty", 102), (3, "kitty", 103)],
+            },
+            ColumnSpec {
+                workspace: 2,
+                column: 0,
+                windows: &[(4, "kitty", 104), (5, "kitty", 105)],
+            },
+        ];
+        let mut ws_proj = FocusProjection::new(
+            TriggerPolicy {
+                focus_sizing: FocusSizing::FollowFocus,
+                ignore_floating: false,
+                ignore_workspace_switch: true,
+            },
+            true,
+        );
+        // Startup on ws1(1): sweeps 2 & 3 on ws1 only; ws2 (4 & 5) untouched!
+        assert_eq!(
+            ws_proj
+                .apply(
+                    &tiled_capture(Backend::Umbriel, 1, Some(1), &ws_layout),
+                    "kitty"
+                )
+                .unwrap(),
+            vec![
+                FocusEvent::Blur {
+                    window: sticky_target(Backend::Umbriel, 2, 102)
+                },
+                FocusEvent::Blur {
+                    window: sticky_target(Backend::Umbriel, 3, 103)
+                },
+                FocusEvent::Focus {
+                    window: sticky_target(Backend::Umbriel, 1, 101)
+                },
+            ]
+        );
+        // ws1 1 -> 2: blurs 1 only (3 already notified), focuses 2; ws2 untouched.
+        assert_eq!(
+            ws_proj
+                .apply(
+                    &tiled_capture(Backend::Umbriel, 1, Some(2), &ws_layout),
+                    "kitty"
+                )
+                .unwrap(),
+            vec![
+                FocusEvent::Blur {
+                    window: sticky_target(Backend::Umbriel, 1, 101)
+                },
+                FocusEvent::Focus {
+                    window: sticky_target(Backend::Umbriel, 2, 102)
+                },
+            ]
+        );
+        // Switch to ws2(4): held -> zero events.
+        assert!(
+            ws_proj
+                .apply(
+                    &tiled_capture(Backend::Umbriel, 2, Some(4), &ws_layout),
+                    "kitty"
+                )
+                .unwrap()
+                .is_empty()
+        );
+        // Move ws2 4 -> 5: sweeps ws2(4) only and focuses 5; ws1 (1, 2, 3) untouched!
+        assert_eq!(
+            ws_proj
+                .apply(
+                    &tiled_capture(Backend::Umbriel, 2, Some(5), &ws_layout),
+                    "kitty"
+                )
+                .unwrap(),
+            vec![
+                FocusEvent::Blur {
+                    window: sticky_target(Backend::Umbriel, 4, 104)
+                },
+                FocusEvent::Focus {
+                    window: sticky_target(Backend::Umbriel, 5, 105)
+                },
+            ]
+        );
+
+        // Shared-PID deduplication and unselected_notified clearing in Global mode.
+        let shared_global_layout = [ColumnSpec {
+            workspace: 1,
+            column: 0,
+            windows: &[(1, "kitty", 100), (2, "kitty", 100), (3, "kitty", 200)],
+        }];
+        let mut shared = FocusProjection::new(TriggerPolicy::zoomer_default(), true);
+        // Startup on W3 (pid 200): blurs pid 100 ONCE (even though W1 and W2 share pid 100).
+        assert_eq!(
+            shared
+                .apply(
+                    &tiled_capture(Backend::Niri, 1, Some(3), &shared_global_layout),
+                    "kitty"
+                )
+                .unwrap(),
+            vec![
+                FocusEvent::Blur {
+                    window: sticky_target(Backend::Niri, 1, 100)
+                },
+                FocusEvent::Focus {
+                    window: sticky_target(Backend::Niri, 3, 200)
+                },
+            ]
+        );
+        // Move W3 -> W1 (pid 100): blurs W3, focuses W1 (clearing both W1 and W2 from unselected_notified).
+        assert_eq!(
+            shared
+                .apply(
+                    &tiled_capture(Backend::Niri, 1, Some(1), &shared_global_layout),
+                    "kitty"
+                )
+                .unwrap(),
+            vec![
+                FocusEvent::Blur {
+                    window: sticky_target(Backend::Niri, 3, 200)
+                },
+                FocusEvent::Focus {
+                    window: sticky_target(Backend::Niri, 1, 100)
+                },
+            ]
+        );
+        // Move W1 (pid 100) -> W2 (pid 100): skip blur for pid 100, emit Focus(W2).
+        assert_eq!(
+            shared
+                .apply(
+                    &tiled_capture(Backend::Niri, 1, Some(2), &shared_global_layout),
+                    "kitty"
+                )
+                .unwrap(),
+            vec![FocusEvent::Focus {
+                window: sticky_target(Backend::Niri, 2, 100)
+            }]
+        );
+        // Move W2 (pid 100) -> W3 (pid 200): blur pid 100 ONCE, focus W3.
+        assert_eq!(
+            shared
+                .apply(
+                    &tiled_capture(Backend::Niri, 1, Some(3), &shared_global_layout),
+                    "kitty"
+                )
+                .unwrap(),
+            vec![
+                FocusEvent::Blur {
+                    window: sticky_target(Backend::Niri, 2, 100)
+                },
+                FocusEvent::Focus {
+                    window: sticky_target(Backend::Niri, 3, 200)
+                },
+            ]
         );
     }
 }

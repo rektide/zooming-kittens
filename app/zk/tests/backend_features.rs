@@ -112,6 +112,9 @@ fn zoomer_backend_cli_is_available_even_without_its_features() {
     assert!(text.contains("--backend"), "{text}");
     assert!(text.contains("niri") && text.contains("umbriel"), "{text}");
     assert!(text.contains("--zoom-focus-sizing"), "{text}");
+    assert!(text.contains("--zoom-absolute-unselected"), "{text}");
+    assert!(text.contains("--zoom-additive-unselected"), "{text}");
+    assert!(text.contains("--zoom-multiplicative-unselected"), "{text}");
     assert!(text.contains("--zoom-ignore-floating"), "{text}");
     assert!(text.contains("--zoom-no-ignore-floating"), "{text}");
     assert!(text.contains("--zoom-ignore-workspace-switch"), "{text}");
