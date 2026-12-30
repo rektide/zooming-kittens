@@ -8,7 +8,7 @@ generated: { at: 2026-10-15, by: 'model:zai-coding-plan/glm-5.3#high' }
 updated: { at: 2026-12-29, by: 'model:google/gemini-neon#xhigh' }
 sources:
   - resource: agy://4cea8993-4c88-491b-b95e-1d290521f605
-    title: Add sticky-columns, shared composable trigger filters (ignore_floating, ignore_workspace_switch), and independent selected/unselected font zoom controls for Zoomer across niri and Umbriel
+    title: Add sticky-columns, shared composable trigger filters (ignore_floating and ignore_workspace_switch, both defaulting to true), and independent selected/unselected font zoom controls for Zoomer across niri and Umbriel
   - resource: opencode://ses_e310ffa7fffeeG5JUHl4w0WCiE
     title: Implement Umbriel focus zoom, correct failed-focus blur, replace external-helper auth with target-bound key discovery and verify feature isolation
   - resource: file:///home/rektide/archive/kovidgoyal/kitty/kitty/child.py
@@ -133,9 +133,9 @@ guards (`ignore_floating` and `ignore_workspace_switch`), and scope transition
 independently of `[longcat]` via TOML, `ZK_ZOOM__*` environment variables, or
 CLI flags (`--zoom-focus-sizing` / `--focus-sizing`, `--zoom-ignore-floating` /
 `--ignore-floating`, `--zoom-ignore-workspace-switch` /
-`--ignore-workspace-switch`, plus `--*-no-ignore-*` negations). Defaults remain
-`focus_sizing = "follow-focus"`, `ignore_floating = false`, and
-`ignore_workspace_switch = false`.
+`--ignore-workspace-switch`, plus `--*-no-ignore-*` negations). Defaults are `focus_sizing = "follow-focus"`, `ignore_floating = true`, and
+`ignore_workspace_switch = true` (both guards can be opted out independently via
+`--no-ignore-*`, `=false`, env, or TOML).
 
 - **`ignore_floating`:** while a floating, scratchpad, or unknown-placement
   window has focus (including same-ID tile-to-float transitions or dangling
@@ -198,8 +198,8 @@ CLI flags (`--zoom-focus-sizing` / `--focus-sizing`, `--zoom-ignore-floating` /
   adjustments.
 
 Acquisition binds the first current windows census (and current workspaces
-census whenever `sticky-columns` or `ignore_workspace_switch` is enabled), not
-Umbriel's unseen epoch-0 placeholder. Exactly the pristine initial Umbriel
+census whenever `sticky-columns` or `ignore_workspace_switch` is enabled — i.e.,
+by default), not Umbriel's unseen epoch-0 placeholder. Exactly the pristine initial Umbriel
 `EpochChanged` marker is permitted; later discontinuities, stale captures, epoch
 changes, lag and source closure stop control. Startup checks queued continuity
 evidence before using the latest capture, so a healthy reconnect cannot hide

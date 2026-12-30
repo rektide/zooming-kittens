@@ -8,7 +8,7 @@ generated: { at: 2026-10-15, by: 'model:openai/gpt-6.1-sol#medium' }
 updated: { at: 2026-12-29, by: 'model:google/gemini-neon#xhigh' }
 sources:
   - resource: agy://4cea8993-4c88-491b-b95e-1d290521f605
-    title: Migrate stock Longcat onto shared TriggerReducer with ignore_floating (default on), ignore_workspace_switch, and hold_reason diagnostics
+    title: Migrate stock Longcat onto shared TriggerReducer with ignore_floating and ignore_workspace_switch (both default on) and hold_reason diagnostics
   - resource: opencode://ses_dc637a79fffenejM95D47UYx8a
     title: Route workspace-scoped sticky navigation through existing stock Feedback planning and send admission
   - resource: opencode://ses_e310e7816ffeno1fBCUgYLykPq
@@ -80,7 +80,7 @@ CLI > env > TOML > default precedence: `--ignore-floating` /
 `--no-ignore-floating` (`ZK_LONGCAT__IGNORE_FLOATING`, `[longcat].ignore_floating`,
 default `true`) and `--ignore-workspace-switch` / `--no-ignore-workspace-switch`
 (`ZK_LONGCAT__IGNORE_WORKSPACE_SWITCH`, `[longcat].ignore_workspace_switch`,
-default `false`). Generated systemd units emit only explicitly supplied flags.
+default `true`). Generated systemd units emit only explicitly supplied flags.
 
 ## Stock Feedback composition
 
@@ -99,13 +99,14 @@ in-flight `AmbiguousAxis` overlap without granting a new transition):
   receipt accounting, and quiet manual resize guidance remain active while held,
   and shutdown while held drains without restoring. Passing
   `--no-ignore-floating` restores the unguarded behavior.
-- **Workspace-switch guard (`ignore_workspace_switch`, default `false`):** holds
+- **Workspace-switch guard (`ignore_workspace_switch`, default `true`):** holds
   across workspace switches (in either windows-vs-workspaces arrival order) and
   empty-workspace round-trips until focus moves within the destination workspace.
   In `follow-focus` mode, qualifying transitions emit
   `SizingPermission::WithinWorkspace`, scoping emphasis and neutral restores to
   the active workspace while leaving other workspaces untouched and holding
-  (drain-only, zero restores) at shutdown.
+  (drain-only, zero restores) at shutdown. Passing
+  `--no-ignore-workspace-switch` opts out.
 - **Sticky columns (`focus_sizing = "sticky-columns"`, default):** arms on the
   first reliable tiled focus in a column, then grants one `RowTransition` goal
   on a row-to-row move within that same column on either supported axis. The
@@ -113,7 +114,7 @@ in-flight `AmbiguousAxis` overlap without granting a new transition):
   not saved pixels; a lateral/workspace move, a floater, or lost evidence
   cancels unsent work. Unknown or transitional placement merely rearms on
   recovery. Sticky shutdown drains without restoring.
-- **`follow-focus` (without `ignore_workspace_switch`):** grants global
+- **`follow-focus` (with `--no-ignore-workspace-switch`):** grants global
   `SizingPermission::FollowFocus`, retaining emphasis and neutral restores on
   blur and unheld shutdown.
 

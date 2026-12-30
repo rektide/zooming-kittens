@@ -6,7 +6,7 @@ resource: README.md
 status: maintained
 sources:
   - resource: agy://4cea8993-4c88-491b-b95e-1d290521f605
-    title: Add sticky-columns, shared composable trigger filters (ignore_floating, ignore_workspace_switch), and independent selected/unselected font zoom controls for Zoomer and stock Longcat
+    title: Add sticky-columns, shared composable trigger filters (ignore_floating and ignore_workspace_switch, both defaulting to true), and independent selected/unselected font zoom controls for Zoomer and stock Longcat
   - resource: opencode://ses_dc637a79fffenejM95D47UYx8a
     title: Implement default sticky-column sizing on stock Umbriel without restructuring Longcat
   - resource: "opencode://ses_de8d5392fffeAq1N9nBVfnWGtH"
@@ -99,7 +99,8 @@ workspace switches, and floating/tabbed/maximized windows leave each column's
 achieved font sizes untouched.
 
 Two independent trigger guards compose with either Zoomer policy (both default
-`false`, independent of `[longcat]`):
+`true`, independent of `[longcat]`; opt out with `--no-ignore-*`, `=false`, env,
+or TOML):
 
 - **Ignore floating** (`--zoom-ignore-floating` / `--zoom-no-ignore-floating`,
   aliases `--ignore-floating` / `--no-ignore-floating` on `zk zoomer`,
@@ -132,8 +133,8 @@ zk zoomer --backend umbriel --zoom-focus-sizing sticky-columns --zoom-additive 3
 # Keep the selected terminal at baseline and shrink unselected siblings by -2pt in sticky columns
 zk zoomer --backend umbriel --zoom-focus-sizing sticky-columns --zoom-additive 0 --zoom-additive-unselected -2 --zoom-step-size 2
 
-# Follow-focus with floating and workspace-switch guards enabled
-zk zoomer --backend umbriel --ignore-floating --ignore-workspace-switch --zoom-additive 3 --zoom-step-size 3
+# Follow-focus with unrestricted global triggers (opting out of both default guards)
+zk zoomer --backend umbriel --no-ignore-floating --no-ignore-workspace-switch --zoom-additive 3 --zoom-step-size 3
 ```
 
 Backend selection defaults to niri. Use Ctrl-C/SIGINT for orderly restoration
@@ -162,10 +163,12 @@ guards, separate from `[zoom]`:
   accepting manual resize guidance.
 - **Ignore workspace switch** (`--ignore-workspace-switch` /
   `--no-ignore-workspace-switch`, `ZK_LONGCAT__IGNORE_WORKSPACE_SWITCH`,
-  `[longcat] ignore_workspace_switch`, default `false`): holds across workspace
+  `[longcat] ignore_workspace_switch`, default `true`): holds across workspace
   switches until focus moves within the destination workspace, scoping
   `follow-focus` writes to the active workspace and leaving other workspaces and
-  shutdown sizes in place.
+  shutdown sizes in place. Pass `--no-ignore-workspace-switch` with
+  `--focus-sizing follow-focus` for unrestricted global restores across
+  workspaces and shutdown.
 
 Niri and explicitly selected conditional Umbriel keep immutable-baseline Episode
 semantics; conflicting changes suspend those routes rather than learning.
