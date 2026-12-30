@@ -470,8 +470,10 @@ async fn queued_loss_then_healthy_same_epoch_never_restores_authority() {
 }
 fn config() -> LongcatConfig {
     LongcatConfig {
-        // Existing convergence fixtures exercise the legacy follow-focus path.
+        // Existing convergence fixtures exercise the legacy unrestricted follow-focus path.
         focus_sizing: crate::config::FocusSizing::FollowFocus,
+        ignore_floating: false,
+        ignore_workspace_switch: false,
         resize_debounce_ms: 10,
         ..LongcatConfig::default()
     }
@@ -675,7 +677,7 @@ fn stock_is_explicit_default_and_axis_minima_are_independent() {
         crate::config::FocusSizing::StickyColumns
     );
     assert!(config.ignore_floating);
-    assert!(!config.ignore_workspace_switch);
+    assert!(config.ignore_workspace_switch);
     assert_eq!(
         command(&["--focus-sizing", "follow-focus"])
             .compose(config.clone())
@@ -683,11 +685,11 @@ fn stock_is_explicit_default_and_axis_minima_are_independent() {
             .focus_sizing,
         crate::config::FocusSizing::FollowFocus
     );
-    let flipped = command(&["--no-ignore-floating", "--ignore-workspace-switch"])
+    let flipped = command(&["--no-ignore-floating", "--no-ignore-workspace-switch"])
         .compose(config.clone())
         .unwrap();
     assert!(!flipped.ignore_floating);
-    assert!(flipped.ignore_workspace_switch);
+    assert!(!flipped.ignore_workspace_switch);
     assert!(command(&["--minimum-width", "0"]).compose(config).is_err());
     assert_eq!(
         command(&["--umbriel-control", "conditional"]).umbriel_control,
@@ -1827,10 +1829,12 @@ async fn follow_focus_float_guard_holds_sizing_and_shutdown_while_draining_recei
         (c, a, float.key)
     };
 
-    // Part 1: FollowFocus + ignore_floating = true (LongcatConfig default).
+    // Part 1: FollowFocus + ignore_floating = true (with ignore_workspace_switch = false
+    // to isolate float-guard shutdown semantics).
     let (c, a, float_key) = make_scene();
     let guarded = LongcatConfig {
         focus_sizing: crate::config::FocusSizing::FollowFocus,
+        ignore_workspace_switch: false,
         resize_debounce_ms: 10,
         ..LongcatConfig::default()
     };
@@ -1931,11 +1935,12 @@ async fn follow_focus_float_guard_holds_sizing_and_shutdown_while_draining_recei
         "expected manual resize during float hold to teach guidance"
     );
 
-    // Part 2: Opt-out (`ignore_floating = false`) still restores neutral on float focus.
+    // Part 2: Opt-out (`ignore_floating = false, ignore_workspace_switch = false`) still restores neutral on float focus.
     let (c, a, float_key) = make_scene();
     let unguarded = LongcatConfig {
         focus_sizing: crate::config::FocusSizing::FollowFocus,
         ignore_floating: false,
+        ignore_workspace_switch: false,
         resize_debounce_ms: 10,
         ..LongcatConfig::default()
     };
@@ -2017,10 +2022,11 @@ async fn follow_focus_ignore_workspace_switch_preserves_other_workspaces_while_s
 
     let ws_guarded = LongcatConfig {
         focus_sizing: crate::config::FocusSizing::FollowFocus,
-        ignore_workspace_switch: true,
         resize_debounce_ms: 10,
         ..LongcatConfig::default()
     };
+    assert!(ws_guarded.ignore_floating);
+    assert!(ws_guarded.ignore_workspace_switch);
 
     let a_key = a.clone();
     let l_key = lateral.clone();

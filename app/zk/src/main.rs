@@ -191,7 +191,7 @@ enum CliSubcommand {
             require_equals = true,
             value_name = "BOOL",
             overrides_with = "zoom_no_ignore_floating",
-            help = "Hold font sizes while a floating or scratchpad window is focused (default: false)"
+            help = "Hold font sizes while a floating or scratchpad window is focused (default: true)"
         )]
         zoom_ignore_floating: Option<bool>,
 
@@ -212,7 +212,7 @@ enum CliSubcommand {
             require_equals = true,
             value_name = "BOOL",
             overrides_with = "zoom_no_ignore_workspace_switch",
-            help = "Hold font sizes across workspace switches until focus moves within the destination workspace (default: false)"
+            help = "Hold font sizes across workspace switches until focus moves within the destination workspace (default: true)"
         )]
         zoom_ignore_workspace_switch: Option<bool>,
 
@@ -346,7 +346,7 @@ struct Args {
         require_equals = true,
         value_name = "BOOL",
         overrides_with = "zoom_no_ignore_floating",
-        help = "Hold font sizes while a floating or scratchpad window is focused (default: false)"
+        help = "Hold font sizes while a floating or scratchpad window is focused (default: true)"
     )]
     zoom_ignore_floating: Option<bool>,
 
@@ -365,7 +365,7 @@ struct Args {
         require_equals = true,
         value_name = "BOOL",
         overrides_with = "zoom_no_ignore_workspace_switch",
-        help = "Hold font sizes across workspace switches until focus moves within the destination workspace (default: false)"
+        help = "Hold font sizes across workspace switches until focus moves within the destination workspace (default: true)"
     )]
     zoom_ignore_workspace_switch: Option<bool>,
 

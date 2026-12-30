@@ -141,28 +141,37 @@ fn invoke_zoomer_raw(
 #[test]
 fn zoom_trigger_guard_precedence_is_independent_of_longcat() {
     for (file, envs, pre_args, args, exp_float, exp_ws) in [
-        // Zoomer defaults: both false, even though Longcat defaults ignore_floating = true.
-        ("", &[][..], &[][..], &[][..], false, false),
-        // Longcat settings do not bleed into Zoomer.
+        // Zoomer defaults: both true out of the box.
+        ("", &[][..], &[][..], &[][..], true, true),
+        // Longcat opt-outs do not bleed into Zoomer.
         (
-            "[longcat]\nignore_floating = true\nignore_workspace_switch = true\n",
+            "[longcat]\nignore_floating = false\nignore_workspace_switch = false\n",
             &[
-                ("ZK_LONGCAT__IGNORE_FLOATING", "true"),
-                ("ZK_LONGCAT__IGNORE_WORKSPACE_SWITCH", "true"),
+                ("ZK_LONGCAT__IGNORE_FLOATING", "false"),
+                ("ZK_LONGCAT__IGNORE_WORKSPACE_SWITCH", "false"),
             ][..],
             &[][..],
             &[][..],
-            false,
-            false,
+            true,
+            true,
         ),
-        // TOML [zoom] enables both guards.
+        // Omitting guards in a partial [zoom] table preserves both `true` defaults.
         (
-            "[zoom]\nignore_floating = true\nignore_workspace_switch = true\n",
+            "[zoom]\nadditive = 3.0\n",
             &[][..],
             &[][..],
             &[][..],
             true,
             true,
+        ),
+        // TOML [zoom] opts out of both guards.
+        (
+            "[zoom]\nignore_floating = false\nignore_workspace_switch = false\n",
+            &[][..],
+            &[][..],
+            &[][..],
+            false,
+            false,
         ),
         // Env overrides TOML.
         (
@@ -203,14 +212,29 @@ fn zoom_trigger_guard_precedence_is_independent_of_longcat() {
             false,
             true,
         ),
-        // Top-level flags merge before `zoomer` without swallowing the subcommand name.
+        // Top-level negation flags merge before `zoomer` without swallowing the subcommand name.
         (
             "",
             &[][..],
-            &["--zoom-ignore-floating", "--zoom-ignore-workspace-switch"][..],
+            &[
+                "--zoom-no-ignore-floating",
+                "--zoom-no-ignore-workspace-switch",
+            ][..],
             &[][..],
+            false,
+            false,
+        ),
+        // Subcommand explicit enable overrides top-level negation.
+        (
+            "",
+            &[][..],
+            &[
+                "--zoom-no-ignore-floating",
+                "--zoom-no-ignore-workspace-switch",
+            ][..],
+            &["--ignore-floating"][..],
             true,
-            true,
+            false,
         ),
         // Subcommand negation overrides top-level flag.
         (

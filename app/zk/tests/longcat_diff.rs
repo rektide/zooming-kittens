@@ -756,13 +756,13 @@ fn diff_cli_trigger_guard_parity_for_ignore_floating_and_ignore_workspace_switch
             .unwrap_or_else(|| panic!("missing step {idx} in {stdout}"))
     };
 
-    // 1. follow-focus + --ignore-floating (default): step 7 (float focus) MUST emit no intent.
+    // 1. follow-focus with default guards (`ignore_floating = true, ignore_workspace_switch = true`):
+    //    step 7 (float focus) and steps 11-12 (ws switch) emit no intent; step 13 targets ws-2 only!
     let guarded = run_diff_file(
         &trace,
         &[
             "--focus-sizing",
             "follow-focus",
-            "--ignore-floating",
             "--simulate-handled",
             "--verbose",
         ],
@@ -777,17 +777,30 @@ fn diff_cli_trigger_guard_parity_for_ignore_floating_and_ignore_workspace_switch
     assert_eq!(guarded_summary["mismatches"], json!([]));
     assert!(
         step_record(&guarded, 7).get("intent").is_none(),
-        "ignore_floating must hold on float step: {}",
+        "default ignore_floating must hold on float step: {}",
         step_record(&guarded, 7)
     );
+    assert!(
+        step_record(&guarded, 11).get("intent").is_none()
+            && step_record(&guarded, 12).get("intent").is_none(),
+        "default ignore_workspace_switch must hold across workspace switch steps"
+    );
+    assert_eq!(
+        step_record(&guarded, 13)["intent"]["group"],
+        json!("text:ws-2/number:0"),
+        "within-workspace move on ws-2 must target ws-2 only: {}",
+        step_record(&guarded, 13)
+    );
 
-    // 2. follow-focus + --no-ignore-floating: step 7 (float focus) MUST compile restore intent.
+    // 2. follow-focus + --no-ignore-floating + --no-ignore-workspace-switch:
+    //    step 7 (float focus) compiles restore intent and step 12 (ws switch) compiles intent immediately!
     let unguarded = run_diff_file(
         &trace,
         &[
             "--focus-sizing",
             "follow-focus",
             "--no-ignore-floating",
+            "--no-ignore-workspace-switch",
             "--simulate-handled",
             "--verbose",
         ],
@@ -805,47 +818,18 @@ fn diff_cli_trigger_guard_parity_for_ignore_floating_and_ignore_workspace_switch
         "no-ignore-floating must emit restore intent on float step: {}",
         step_record(&unguarded, 7)
     );
-
-    // 3. follow-focus + --ignore-workspace-switch: steps 11-12 (ws switch) emit zero intent;
-    //    step 13 (within ws-2) compiles intent scoped to ws-2!
-    let ws_guarded = run_diff_file(
-        &trace,
-        &[
-            "--focus-sizing",
-            "follow-focus",
-            "--ignore-workspace-switch",
-            "--simulate-handled",
-            "--verbose",
-        ],
-    );
     assert!(
-        ws_guarded.status.success(),
-        "ws_guarded stderr={}\nstdout={}",
-        String::from_utf8_lossy(&ws_guarded.stderr),
-        String::from_utf8_lossy(&ws_guarded.stdout)
-    );
-    let ws_summary = parse_summary(&ws_guarded);
-    assert_eq!(ws_summary["mismatches"], json!([]));
-    assert!(
-        step_record(&ws_guarded, 11).get("intent").is_none()
-            && step_record(&ws_guarded, 12).get("intent").is_none(),
-        "ignore_workspace_switch must hold across workspace switch steps"
-    );
-    assert_eq!(
-        step_record(&ws_guarded, 13)["intent"]["group"],
-        json!("text:ws-2/number:0"),
-        "within-workspace move on ws-2 must target ws-2 only: {}",
-        step_record(&ws_guarded, 13)
+        step_record(&unguarded, 12).get("intent").is_some(),
+        "no-ignore-workspace-switch must emit intent on workspace switch step: {}",
+        step_record(&unguarded, 12)
     );
 
-    // 4. sticky-columns + both guards enabled: zero mismatches and step 13 compiles ws-2/0!
+    // 3. sticky-columns with default guards (both enabled): zero mismatches and step 13 compiles ws-2/0!
     let sticky_both = run_diff_file(
         &trace,
         &[
             "--focus-sizing",
             "sticky-columns",
-            "--ignore-floating",
-            "--ignore-workspace-switch",
             "--simulate-handled",
             "--verbose",
         ],

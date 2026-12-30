@@ -2413,7 +2413,7 @@ mod tests {
             json!({
                 "focus_sizing": "StickyColumns",
                 "ignore_floating": true,
-                "ignore_workspace_switch": false,
+                "ignore_workspace_switch": true,
             }),
             None,
             Some(SinkTarget::Custom(Box::new(blocking))),

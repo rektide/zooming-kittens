@@ -420,6 +420,14 @@ mod tests {
     use std::sync::Arc;
     use zk_desktop::*;
 
+    fn follow_focus_unrestricted() -> TriggerPolicy {
+        TriggerPolicy {
+            focus_sizing: FocusSizing::FollowFocus,
+            ignore_floating: false,
+            ignore_workspace_switch: false,
+        }
+    }
+
     fn sticky_policy() -> TriggerPolicy {
         TriggerPolicy {
             focus_sizing: FocusSizing::StickyColumns,
@@ -526,7 +534,7 @@ mod tests {
 
     #[test]
     fn umbriel_text_ids_preserve_pid_and_original_blur_target() {
-        let mut projection = FocusProjection::default();
+        let mut projection = FocusProjection::new(follow_focus_unrestricted(), false);
         assert!(projection.apply(&acquiring(), "kitty").unwrap().is_empty());
         assert!(
             projection.reducer.scope().is_none(),
@@ -585,7 +593,7 @@ mod tests {
             let task = tokio::spawn(feed(
                 observer,
                 "kitty",
-                TriggerPolicy::zoomer_default(),
+                follow_focus_unrestricted(),
                 false,
                 sender,
             ));
@@ -648,7 +656,7 @@ mod tests {
             feed(
                 observer,
                 "kitty",
-                TriggerPolicy::zoomer_default(),
+                follow_focus_unrestricted(),
                 false,
                 sender,
             )
@@ -683,7 +691,7 @@ mod tests {
 
     #[test]
     fn a_to_b_blurs_original_before_focus() {
-        let mut reducer = FocusProjection::default();
+        let mut reducer = FocusProjection::new(follow_focus_unrestricted(), false);
         assert_eq!(
             reducer.apply(&capture(Some(1)), "kitty").unwrap(),
             vec![FocusEvent::Focus { window: target(1) }]
@@ -699,7 +707,7 @@ mod tests {
 
     #[test]
     fn filter_boundary_and_return_preserve_blur_target() {
-        let mut reducer = FocusProjection::default();
+        let mut reducer = FocusProjection::new(follow_focus_unrestricted(), false);
         reducer.apply(&capture(Some(1)), "kitty").unwrap();
         assert_eq!(
             reducer.apply(&capture(Some(3)), "kitty").unwrap(),
@@ -715,7 +723,7 @@ mod tests {
     #[test]
     fn explicit_none_and_deleted_focused_window_blur_once() {
         for deleted in [false, true] {
-            let mut reducer = FocusProjection::default();
+            let mut reducer = FocusProjection::new(follow_focus_unrestricted(), false);
             let focused = capture(Some(1));
             reducer.apply(&focused, "kitty").unwrap();
             let mut after = capture(None);
@@ -736,7 +744,7 @@ mod tests {
 
     #[test]
     fn metadata_and_geometry_do_not_repeat_focus_or_rewrite_blur_target() {
-        let mut reducer = FocusProjection::default();
+        let mut reducer = FocusProjection::new(follow_focus_unrestricted(), false);
         let mut current = capture(Some(1));
         reducer.apply(&current, "kitty").unwrap();
         let key = current.active_window.clone().unwrap();
@@ -756,7 +764,7 @@ mod tests {
 
     #[test]
     fn unknown_is_not_none_and_loss_never_invents_blur() {
-        let mut reducer = FocusProjection::default();
+        let mut reducer = FocusProjection::new(follow_focus_unrestricted(), false);
         let mut current = capture(Some(1));
         current.windows_status = FamilyStatus::default();
         assert!(reducer.apply(&current, "kitty").unwrap().is_empty());
@@ -810,7 +818,7 @@ mod tests {
             feed(
                 observer,
                 "kitty",
-                TriggerPolicy::zoomer_default(),
+                follow_focus_unrestricted(),
                 false,
                 sender,
             )
@@ -826,7 +834,7 @@ mod tests {
             feed(
                 observer,
                 "kitty",
-                TriggerPolicy::zoomer_default(),
+                follow_focus_unrestricted(),
                 false,
                 sender,
             )
@@ -857,7 +865,7 @@ mod tests {
         let task = tokio::spawn(feed(
             observer,
             "kitty",
-            TriggerPolicy::zoomer_default(),
+            follow_focus_unrestricted(),
             false,
             sender,
         ));
@@ -878,7 +886,7 @@ mod tests {
         let task = tokio::spawn(feed(
             observer,
             "kitty",
-            TriggerPolicy::zoomer_default(),
+            follow_focus_unrestricted(),
             false,
             sender,
         ));
@@ -2054,14 +2062,16 @@ mod tests {
                 windows: &[(4, "kitty", 104)],
             },
         ];
-        let mut projection = FocusProjection::new(
+        let mut projection = FocusProjection::default();
+        assert_eq!(
+            projection.policy,
             TriggerPolicy {
                 focus_sizing: FocusSizing::FollowFocus,
                 ignore_floating: true,
                 ignore_workspace_switch: true,
-            },
-            false,
+            }
         );
+        assert_eq!(projection.policy, TriggerPolicy::zoomer_default());
 
         let make = |focused_ws: u64, active: Option<u64>, float_on: Option<(u64, u64)>| {
             let mut c = tiled_capture(Backend::Umbriel, focused_ws, active, &layout);
@@ -2078,6 +2088,11 @@ mod tests {
             }
             c
         };
+
+        // Default Zoomer projection requires workspaces current before triggering.
+        let mut ws_unseen = make(1, Some(1), None);
+        ws_unseen.workspaces_status = FamilyStatus::default();
+        assert!(projection.apply(&ws_unseen, "kitty").unwrap().is_empty());
 
         // Startup on ws1(A1): zooms A1.
         assert_eq!(
@@ -2169,6 +2184,14 @@ mod tests {
             vec![FocusEvent::Focus {
                 window: sticky_target(Backend::Umbriel, 4, 104)
             }]
+        );
+
+        // Plain tiled workspace switch ws2(D1) -> ws1(A1) holds with zero events.
+        assert!(
+            projection
+                .apply(&make(1, Some(1), None), "kitty")
+                .unwrap()
+                .is_empty()
         );
     }
 
@@ -2774,7 +2797,7 @@ mod tests {
             column: 0,
             windows: &[(1, "kitty", 100), (2, "kitty", 100), (3, "kitty", 200)],
         }];
-        let mut shared = FocusProjection::new(TriggerPolicy::zoomer_default(), true);
+        let mut shared = FocusProjection::new(follow_focus_unrestricted(), true);
         // Startup on W3 (pid 200): blurs pid 100 ONCE (even though W1 and W2 share pid 100).
         assert_eq!(
             shared

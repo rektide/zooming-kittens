@@ -375,7 +375,7 @@ fn live_shadow_umbriel_winstate_to_legacy_with_reconnect_and_trace_round_trip() 
         );
         assert_eq!(
             trace_rows.first().unwrap()["config"]["ignore_workspace_switch"],
-            json!(false)
+            json!(true)
         );
         assert_eq!(trace_rows.last().unwrap()["type"], json!("end"));
         assert_eq!(trace_rows.last().unwrap()["complete"], json!(true));

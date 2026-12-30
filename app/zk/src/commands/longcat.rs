@@ -32,7 +32,7 @@ pub struct LongcatDiffArgs {
         overrides_with = "ignore_floating"
     )]
     pub no_ignore_floating: bool,
-    /// Hold sizing across workspace switches until focus moves within the destination workspace (default from config: false).
+    /// Hold sizing across workspace switches until focus moves within the destination workspace (default from config: true).
     #[arg(
         long,
         num_args = 0..=1,
@@ -158,7 +158,7 @@ pub struct LongcatCommand {
         overrides_with = "ignore_floating"
     )]
     pub no_ignore_floating: bool,
-    /// Hold sizing across workspace switches until focus moves within the destination workspace (default: false).
+    /// Hold sizing across workspace switches until focus moves within the destination workspace (default: true).
     #[arg(
         long,
         num_args = 0..=1,

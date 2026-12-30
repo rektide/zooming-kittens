@@ -218,26 +218,34 @@ fn check_stock_dry_run(file: &str, env: Option<&str>, cli: Option<&str>, expecte
 #[test]
 fn longcat_trigger_guards_respect_toml_env_and_cli_precedence() {
     for (file, envs, cli, exp_float, exp_ws) in [
-        // Defaults: ignore_floating = true, ignore_workspace_switch = false.
-        ("", &[][..], &[][..], true, false),
-        // [zoom] settings do not bleed into [longcat].
+        // Defaults: ignore_floating = true, ignore_workspace_switch = true.
+        ("", &[][..], &[][..], true, true),
+        // [zoom] opt-outs do not bleed into [longcat].
         (
-            "[zoom]\nignore_floating = false\nignore_workspace_switch = true\n",
+            "[zoom]\nignore_floating = false\nignore_workspace_switch = false\n",
             &[
                 ("ZK_ZOOM__IGNORE_FLOATING", "false"),
-                ("ZK_ZOOM__IGNORE_WORKSPACE_SWITCH", "true"),
+                ("ZK_ZOOM__IGNORE_WORKSPACE_SWITCH", "false"),
             ][..],
             &[][..],
             true,
-            false,
-        ),
-        // TOML [longcat] overrides defaults.
-        (
-            "[longcat]\nignore_floating = false\nignore_workspace_switch = true\n",
-            &[][..],
-            &[][..],
-            false,
             true,
+        ),
+        // Partial [longcat] table omitting guards preserves both `true` defaults.
+        (
+            "[longcat]\nminimum_height = 80\n",
+            &[][..],
+            &[][..],
+            true,
+            true,
+        ),
+        // TOML [longcat] opts out independently.
+        (
+            "[longcat]\nignore_floating = false\nignore_workspace_switch = false\n",
+            &[][..],
+            &[][..],
+            false,
+            false,
         ),
         // Env overrides TOML.
         (
@@ -250,16 +258,16 @@ fn longcat_trigger_guards_respect_toml_env_and_cli_precedence() {
             true,
             true,
         ),
-        // CLI overrides env and TOML (`--no-ignore-floating`, `--ignore-workspace-switch`).
+        // CLI overrides env and TOML (`--no-ignore-floating`, `--no-ignore-workspace-switch`).
         (
-            "[longcat]\nignore_floating = true\nignore_workspace_switch = false\n",
+            "[longcat]\nignore_floating = true\nignore_workspace_switch = true\n",
             &[
                 ("ZK_LONGCAT__IGNORE_FLOATING", "true"),
-                ("ZK_LONGCAT__IGNORE_WORKSPACE_SWITCH", "false"),
+                ("ZK_LONGCAT__IGNORE_WORKSPACE_SWITCH", "true"),
             ][..],
-            &["--no-ignore-floating", "--ignore-workspace-switch"][..],
+            &["--no-ignore-floating", "--no-ignore-workspace-switch"][..],
             false,
-            true,
+            false,
         ),
         // Explicit `=true` / `=false` CLI overrides env.
         (

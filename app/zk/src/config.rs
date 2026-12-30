@@ -121,7 +121,8 @@ pub struct LongcatConfig {
     #[serde(default = "default_true")]
     pub ignore_floating: bool,
 
-    /// Hold sizing across workspace switches until focus moves within the destination workspace (default: false).
+    /// Hold sizing across workspace switches until focus moves within the destination workspace (default: true).
+    #[serde(default = "default_true")]
     pub ignore_workspace_switch: bool,
 
     /// Height proportion for active window (default: 0.5)
@@ -149,7 +150,7 @@ impl Default for LongcatConfig {
         Self {
             focus_sizing: FocusSizing::default(),
             ignore_floating: default_true(),
-            ignore_workspace_switch: false,
+            ignore_workspace_switch: default_true(),
             active_height_proportion: default_active_height_proportion(),
             other_height_proportion: default_other_height_proportion(),
             minimum_height: default_minimum_height(),
@@ -525,40 +526,33 @@ mod tests {
     fn zoom_focus_sizing_cli_override_only_applies_when_explicit() {
         let mut config: Config = Figment::new()
             .merge(Toml::string(
-                "[zoom]\nfocus_sizing = \"sticky-columns\"\nignore_floating = true\nignore_workspace_switch = true\n",
+                "[zoom]\nfocus_sizing = \"sticky-columns\"\nignore_floating = false\nignore_workspace_switch = false\n",
             ))
             .extract()
             .unwrap();
         let omitted = CliZoomArgs::default();
-        if let Some(focus_sizing) = omitted.focus_sizing {
-            config.zoom.focus_sizing = focus_sizing.into();
-        }
-        if let Some(ignore_floating) = omitted.ignore_floating {
-            config.zoom.ignore_floating = ignore_floating;
-        }
-        if let Some(ignore_workspace_switch) = omitted.ignore_workspace_switch {
-            config.zoom.ignore_workspace_switch = ignore_workspace_switch;
-        }
+        apply_cli_zoom_args(&mut config.zoom, &omitted).unwrap();
         assert_eq!(config.zoom.focus_sizing, ZoomFocusSizing::StickyColumns);
+        assert!(!config.zoom.ignore_floating);
+        assert!(!config.zoom.ignore_workspace_switch);
+
+        let explicit_true = CliZoomArgs {
+            focus_sizing: Some(FocusSizing::FollowFocus),
+            ignore_floating: Some(true),
+            ignore_workspace_switch: Some(true),
+            ..CliZoomArgs::default()
+        };
+        apply_cli_zoom_args(&mut config.zoom, &explicit_true).unwrap();
+        assert_eq!(config.zoom.focus_sizing, ZoomFocusSizing::FollowFocus);
         assert!(config.zoom.ignore_floating);
         assert!(config.zoom.ignore_workspace_switch);
 
-        let explicit = CliZoomArgs {
-            focus_sizing: Some(FocusSizing::FollowFocus),
+        let explicit_false = CliZoomArgs {
             ignore_floating: Some(false),
             ignore_workspace_switch: Some(false),
             ..CliZoomArgs::default()
         };
-        if let Some(focus_sizing) = explicit.focus_sizing {
-            config.zoom.focus_sizing = focus_sizing.into();
-        }
-        if let Some(ignore_floating) = explicit.ignore_floating {
-            config.zoom.ignore_floating = ignore_floating;
-        }
-        if let Some(ignore_workspace_switch) = explicit.ignore_workspace_switch {
-            config.zoom.ignore_workspace_switch = ignore_workspace_switch;
-        }
-        assert_eq!(config.zoom.focus_sizing, ZoomFocusSizing::FollowFocus);
+        apply_cli_zoom_args(&mut config.zoom, &explicit_false).unwrap();
         assert!(!config.zoom.ignore_floating);
         assert!(!config.zoom.ignore_workspace_switch);
     }
@@ -575,14 +569,60 @@ mod tests {
             TriggerPolicy::zoomer_default()
         );
         assert!(default.longcat.ignore_floating);
-        assert!(!default.longcat.ignore_workspace_switch);
-        assert!(!default.zoom.ignore_floating);
-        assert!(!default.zoom.ignore_workspace_switch);
+        assert!(default.longcat.ignore_workspace_switch);
+        assert!(default.zoom.ignore_floating);
+        assert!(default.zoom.ignore_workspace_switch);
 
+        // Serde check: omitting ignore_floating / ignore_workspace_switch in TOML (or JSON)
+        // MUST deserialize them as `true`, while explicit `false` deserializes as `false`.
+        let partial_toml: Config = Figment::new()
+            .merge(Toml::string(
+                "[longcat]\nminimum_height = 80\n[zoom]\nadditive = 3.0\n",
+            ))
+            .extract()
+            .unwrap();
+        assert_eq!(
+            partial_toml.longcat.trigger_policy(),
+            TriggerPolicy::longcat_default()
+        );
+        assert_eq!(
+            partial_toml.zoom_trigger_policy(),
+            TriggerPolicy::zoomer_default()
+        );
+        let partial_zoom: ZoomConfig = Figment::new()
+            .merge(Toml::string("additive = 3.0\n"))
+            .extract()
+            .unwrap();
+        assert!(partial_zoom.ignore_floating);
+        assert!(partial_zoom.ignore_workspace_switch);
+        let opt_out_zoom: ZoomConfig = Figment::new()
+            .merge(Toml::string(
+                "ignore_floating = false\nignore_workspace_switch = false\n",
+            ))
+            .extract()
+            .unwrap();
+        assert!(!opt_out_zoom.ignore_floating);
+        assert!(!opt_out_zoom.ignore_workspace_switch);
+
+        #[cfg(any(feature = "niri", feature = "umbriel"))]
+        {
+            let partial_zoom_json: ZoomConfig =
+                serde_json::from_str(r#"{"additive": 3.0}"#).unwrap();
+            assert!(partial_zoom_json.ignore_floating);
+            assert!(partial_zoom_json.ignore_workspace_switch);
+            let opt_out_zoom_json: ZoomConfig = serde_json::from_str(
+                r#"{"ignore_floating": false, "ignore_workspace_switch": false}"#,
+            )
+            .unwrap();
+            assert!(!opt_out_zoom_json.ignore_floating);
+            assert!(!opt_out_zoom_json.ignore_workspace_switch);
+        }
+
+        // Independent opt-outs via TOML.
         let loaded: Config = Figment::new()
             .merge(Toml::string(
                 "[longcat]\nignore_floating = false\nignore_workspace_switch = true\n\
-                 [zoom]\nignore_floating = true\nignore_workspace_switch = true\n",
+                 [zoom]\nignore_floating = true\nignore_workspace_switch = false\n",
             ))
             .extract()
             .unwrap();
@@ -599,9 +639,35 @@ mod tests {
             TriggerPolicy {
                 focus_sizing: FocusSizing::FollowFocus,
                 ignore_floating: true,
-                ignore_workspace_switch: true,
+                ignore_workspace_switch: false,
             }
         );
+
+        // Layered Figment2 overrides (matching Env split("__") keys) and CLI overrides opt out
+        // independently without affecting omitted sibling fields.
+        let mut layered: Config = Figment::new()
+            .merge(Toml::string("[zoom]\nadditive = 3.0\n"))
+            .merge(("longcat.ignore_floating", false))
+            .merge(("longcat.ignore_workspace_switch", false))
+            .merge(("zoom.ignore_workspace_switch", false))
+            .extract()
+            .unwrap();
+        assert!(!layered.longcat.ignore_floating);
+        assert!(!layered.longcat.ignore_workspace_switch);
+        assert!(layered.zoom.ignore_floating);
+        assert!(!layered.zoom.ignore_workspace_switch);
+
+        apply_cli_zoom_args(
+            &mut layered.zoom,
+            &CliZoomArgs {
+                ignore_floating: Some(false),
+                ignore_workspace_switch: Some(true),
+                ..CliZoomArgs::default()
+            },
+        )
+        .unwrap();
+        assert!(!layered.zoom.ignore_floating);
+        assert!(layered.zoom.ignore_workspace_switch);
     }
 
     #[test]

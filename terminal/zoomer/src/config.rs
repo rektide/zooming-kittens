@@ -53,8 +53,8 @@ impl Default for ZoomConfig {
     fn default() -> Self {
         Self {
             focus_sizing: ZoomFocusSizing::default(),
-            ignore_floating: false,
-            ignore_workspace_switch: false,
+            ignore_floating: true,
+            ignore_workspace_switch: true,
             absolute: None,
             absolute_unselected: None,
             additive: None,
@@ -200,8 +200,8 @@ mod tests {
     fn focus_sizing_defaults_to_follow_focus_and_formats_kebab_case() {
         let default = ZoomConfig::default();
         assert_eq!(default.focus_sizing, ZoomFocusSizing::FollowFocus);
-        assert!(!default.ignore_floating);
-        assert!(!default.ignore_workspace_switch);
+        assert!(default.ignore_floating);
+        assert!(default.ignore_workspace_switch);
         assert_eq!(ZoomFocusSizing::FollowFocus.as_str(), "follow-focus");
         assert_eq!(ZoomFocusSizing::StickyColumns.as_str(), "sticky-columns");
         assert!(!default.has_non_neutral_unselected());

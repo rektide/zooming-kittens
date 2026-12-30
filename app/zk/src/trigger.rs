@@ -35,7 +35,7 @@ impl TriggerPolicy {
         Self {
             focus_sizing: FocusSizing::StickyColumns,
             ignore_floating: true,
-            ignore_workspace_switch: false,
+            ignore_workspace_switch: true,
         }
     }
 
@@ -43,8 +43,8 @@ impl TriggerPolicy {
     pub const fn zoomer_default() -> Self {
         Self {
             focus_sizing: FocusSizing::FollowFocus,
-            ignore_floating: false,
-            ignore_workspace_switch: false,
+            ignore_floating: true,
+            ignore_workspace_switch: true,
         }
     }
 
@@ -631,19 +631,27 @@ mod policy_tests {
             TriggerPolicy {
                 focus_sizing: FocusSizing::StickyColumns,
                 ignore_floating: true,
-                ignore_workspace_switch: false,
+                ignore_workspace_switch: true,
             }
         );
         assert_eq!(
             TriggerPolicy::zoomer_default(),
             TriggerPolicy {
                 focus_sizing: FocusSizing::FollowFocus,
+                ignore_floating: true,
+                ignore_workspace_switch: true,
+            }
+        );
+        assert!(TriggerPolicy::zoomer_default().requires_workspaces());
+        assert!(TriggerPolicy::longcat_default().requires_workspaces());
+        assert!(
+            !TriggerPolicy {
+                focus_sizing: FocusSizing::FollowFocus,
                 ignore_floating: false,
                 ignore_workspace_switch: false,
             }
+            .requires_workspaces()
         );
-        assert!(!TriggerPolicy::zoomer_default().requires_workspaces());
-        assert!(TriggerPolicy::longcat_default().requires_workspaces());
         assert!(
             TriggerPolicy {
                 focus_sizing: FocusSizing::FollowFocus,
@@ -1253,7 +1261,11 @@ mod tests {
     fn combo_6_sticky_columns_ignore_floating() {
         let layout = standard_layout();
         let q = DefaultColumnQualifier;
-        let mut r = TriggerReducer::new(TriggerPolicy::longcat_default());
+        let mut r = TriggerReducer::new(TriggerPolicy {
+            focus_sizing: FocusSizing::StickyColumns,
+            ignore_floating: true,
+            ignore_workspace_switch: false,
+        });
         assert_eq!(
             r.observe(&make_capture(1, &[1, 2], Some(1), &layout, Some(1)), &q)
                 .unwrap(),
@@ -1361,11 +1373,16 @@ mod tests {
     fn combo_8_sticky_columns_ignore_floating_and_workspace_switch() {
         let layout = standard_layout();
         let q = DefaultColumnQualifier;
-        let mut r = TriggerReducer::new(TriggerPolicy {
-            focus_sizing: FocusSizing::StickyColumns,
-            ignore_floating: true,
-            ignore_workspace_switch: true,
-        });
+        let policy = TriggerPolicy::longcat_default();
+        assert_eq!(
+            policy,
+            TriggerPolicy {
+                focus_sizing: FocusSizing::StickyColumns,
+                ignore_floating: true,
+                ignore_workspace_switch: true,
+            }
+        );
+        let mut r = TriggerReducer::new(policy);
         assert_eq!(
             r.observe(&make_capture(1, &[1, 2], Some(1), &layout, Some(1)), &q)
                 .unwrap(),
@@ -1748,8 +1765,12 @@ mod tests {
         let layout = standard_layout();
         let q = DefaultColumnQualifier;
 
-        // FollowFocus without workspaces only requires windows_status.is_current().
-        let mut ff = TriggerReducer::new(TriggerPolicy::zoomer_default());
+        // FollowFocus without workspaces (explicit opt-out) only requires windows_status.is_current().
+        let mut ff = TriggerReducer::new(TriggerPolicy {
+            focus_sizing: FocusSizing::FollowFocus,
+            ignore_floating: false,
+            ignore_workspace_switch: false,
+        });
         let mut not_ready = make_capture(1, &[1], Some(1), &layout, Some(1));
         not_ready.windows_status = FamilyStatus::default();
         not_ready.workspaces_status = FamilyStatus::default();
@@ -1781,6 +1802,17 @@ mod tests {
             Some(1),
             2,
             false,
+        );
+
+        // Zoomer's default (FollowFocus + ignore_workspace_switch = true) requires workspaces too.
+        let mut zoom_default = TriggerReducer::new(TriggerPolicy::zoomer_default());
+        assert_eq!(
+            zoom_default.observe(&win_only, &q).unwrap(),
+            TriggerDisposition::Hold(HoldReason::NotReady)
+        );
+        assert_eq!(
+            zoom_default.observe(&stale_ws, &q),
+            Err(TriggerFreshnessError::WorkspacesStale)
         );
 
         // StickyColumns / ignore_workspace_switch requires both families current in capture.scope.epoch.

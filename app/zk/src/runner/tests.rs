@@ -46,11 +46,11 @@ fn cli_defaults_are_optional_overrides_and_weights_normalize() {
 fn longcat_and_diff_bool_guard_flags_compose_and_preserve_positional_trace() {
     let base = LongcatConfig::default();
     assert!(base.ignore_floating);
-    assert!(!base.ignore_workspace_switch);
+    assert!(base.ignore_workspace_switch);
 
     let unchanged = command(&[]).compose(base.clone()).unwrap();
     assert!(unchanged.ignore_floating);
-    assert!(!unchanged.ignore_workspace_switch);
+    assert!(unchanged.ignore_workspace_switch);
 
     let disabled_float = command(&["--no-ignore-floating"])
         .compose(base.clone())
@@ -70,18 +70,28 @@ fn longcat_and_diff_bool_guard_flags_compose_and_preserve_positional_trace() {
         .unwrap();
     assert!(override_order.ignore_floating);
 
-    let ws_enabled = command(&["--ignore-workspace-switch"])
+    let ws_disabled = command(&["--no-ignore-workspace-switch"])
         .compose(base.clone())
+        .unwrap();
+    assert!(!ws_disabled.ignore_workspace_switch);
+
+    let ws_explicit_false = command(&["--ignore-workspace-switch=false"])
+        .compose(base.clone())
+        .unwrap();
+    assert!(!ws_explicit_false.ignore_workspace_switch);
+
+    let ws_enabled = command(&["--no-ignore-workspace-switch", "--ignore-workspace-switch"])
+        .compose(LongcatConfig {
+            ignore_workspace_switch: false,
+            ..base.clone()
+        })
         .unwrap();
     assert!(ws_enabled.ignore_workspace_switch);
 
-    let ws_disabled = command(&["--ignore-workspace-switch", "--no-ignore-workspace-switch"])
-        .compose(LongcatConfig {
-            ignore_workspace_switch: true,
-            ..base
-        })
+    let ws_re_disabled = command(&["--ignore-workspace-switch", "--no-ignore-workspace-switch"])
+        .compose(base)
         .unwrap();
-    assert!(!ws_disabled.ignore_workspace_switch);
+    assert!(!ws_re_disabled.ignore_workspace_switch);
 
     // Positional trace argument MUST NOT be swallowed as the value of --ignore-floating.
     let diff = command(&[
